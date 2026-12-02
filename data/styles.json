@@ -2565,7 +2565,7 @@
       "temporal_texture": "The photorealistic lighting and textures remain perfectly stable, while the flat primary-colored marker strokes exhibit a slight frame-by-frame edge boil, maintaining their unshaded, opaque 2D quality.",
       "avoid": "Avoid applying 3D lighting, shadows, or gradients to the drawn doodles, and prevent the photorealistic elements from looking painted, illustrated, or stylized."
     },
-    "backgroundType": 1,
+    "backgroundType": 0,
     "createdAt": "2026-12-02T12:20:37.074Z"
   }
 ]
