@@ -1,7 +1,6 @@
 const API = '';
 const PREVIEW_SETTINGS_KEY = 'preview-generation-settings';
 const DEFAULT_PREVIEW_SETTINGS = {
-  palette_mode: 'reference',
   primary_color: '#0b1f46',
   accent_color: '#d4af37',
   secondary_color: '#fffff0',
@@ -54,7 +53,6 @@ function getPreviewSettings() {
   const settings = { ...DEFAULT_PREVIEW_SETTINGS };
   const strength = parseFloat(document.getElementById('preview-setting-strength').value);
 
-  settings.palette_mode = document.getElementById('preview-setting-palette').value;
   settings.primary_color = document.getElementById('preview-setting-primary-color').value || DEFAULT_PREVIEW_SETTINGS.primary_color;
   settings.accent_color = document.getElementById('preview-setting-accent-color').value || DEFAULT_PREVIEW_SETTINGS.accent_color;
   settings.secondary_color = document.getElementById('preview-setting-secondary-color').value || DEFAULT_PREVIEW_SETTINGS.secondary_color;
@@ -76,25 +74,15 @@ function loadPreviewSettings() {
   }
 
   const settings = { ...DEFAULT_PREVIEW_SETTINGS, ...saved };
-  const palette = document.getElementById('preview-setting-palette');
-  const savedColors = ['primary_color', 'accent_color', 'secondary_color']
-    .some(key => settings[key] !== DEFAULT_PREVIEW_SETTINGS[key]);
-  const paletteMode = saved?.palette_mode ?? (savedColors ? 'custom' : 'reference');
-  palette.value = paletteMode === 'custom' ? 'custom' : 'reference';
   document.getElementById('preview-setting-primary-color').value = settings.primary_color;
   document.getElementById('preview-setting-accent-color').value = settings.accent_color;
   document.getElementById('preview-setting-secondary-color').value = settings.secondary_color;
   document.getElementById('preview-setting-background-color').value = settings.background_color;
   document.getElementById('preview-setting-strength').value = settings.strength;
 
-  function onSettingChange(event) {
-    if (event.currentTarget.hasAttribute('data-palette-color')) palette.value = 'custom';
-    savePreviewSettings();
-  }
-  palette.addEventListener('change', savePreviewSettings);
   document.querySelectorAll('.global-preview-settings input').forEach((input) => {
-    input.addEventListener('input', onSettingChange);
-    input.addEventListener('change', onSettingChange);
+    input.addEventListener('input', savePreviewSettings);
+    input.addEventListener('change', savePreviewSettings);
   });
 }
 

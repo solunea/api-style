@@ -13,9 +13,8 @@ const scene = 'A forest beside a lake. The sign reads "R&D $& {{primary_color}}"
 const subjectDetails = 'One black cat with pointed ears, large white eyes and thin whiskers.';
 const uploadedReference = 'https://api.replicate.com/v1/files/source';
 const pImageStyle = {
-  look: 'Retro pixel art with stair-stepped outlines, checkerboard dithering and pale yellow light.',
-  cutout: 'Crisp pixel clusters and dark stair-stepped outlines around the subject.',
-  palette: {primary_color: 'butter yellow', secondary_color: 'tangerine', accent_color: 'dark umber', background_color: 'blue'}
+  look: 'Retro pixel art with stair-stepped outlines and checkerboard dithering.',
+  cutout: 'Crisp pixel clusters and dark stair-stepped outlines around the subject.'
 };
 
 // Exercise the real routes and export builder against in-memory storage and Replicate.
@@ -143,7 +142,8 @@ test('image analysis uses the selected prompt profile for uploaded and stored im
   const api = server();
   assert.equal((await api.request('post', '/api/analyze', {model: ideogram46, image_path: reference})).status, 200);
   assert.match(api.calls.at(-1).input.prompt, /four reusable English prompt strings for Ideogram 4\.6/);
-  assert.match(api.calls.at(-1).input.prompt, /reference's actual palette/);
+  assert.match(api.calls.at(-1).input.prompt, /Use \{\{primary_color\}\} where the dominant style color belongs/);
+  assert.match(api.calls.at(-1).input.prompt, /Map any distinct contrasting accent in the reference to \{\{accent_color\}\}/);
   for (const [body, file] of [
     [{model: pImage, image_path: reference}],
     [{model: pImage}, {path: path.join(root, reference), mimetype: 'image/png'}]
@@ -178,8 +178,8 @@ test('single preview uses an unsaved model selection and describes a reference o
   assert.equal(result.status, 200, JSON.stringify(result.body));
   assert.deepEqual(api.calls.map(call => call.model), ['openai/gpt-5-nano', pImage, pImage]);
   assert.match(api.calls[0].input.prompt, /legible text verbatim/);
-  assert.equal(api.calls[1].input.prompt, `${scene}\nStyle deep navy blue`);
-  assert.equal(api.calls[2].input.prompt, `${scene}\n\nCutout`);
+  assert.ok(api.calls[1].input.prompt.endsWith(`${scene}\nStyle deep navy blue`));
+  assert.ok(api.calls[2].input.prompt.endsWith(`${scene}\n\nCutout`));
   for (const {input} of api.calls.slice(1)) {
     assert.match(input.prompt, /A forest beside a lake/);
     assert.equal(input.thinking, 'very low');
@@ -201,7 +201,7 @@ test('P-Image analyzes the scene and uploaded style independently and uses the p
   const result = await api.request('post', '/api/generate-preview', {preview: JSON.stringify({
     model: pImage, reference_image: reference, mode: 'direct',
     prompt: '{{subject}} in {{primary_color}}', prompt_removebg: 'Separate {{subject}} from {{background_color}}',
-    preview_settings: {primary_color: '#162f52', background_color: '#f7f7f7'}
+    preview_settings: {palette_mode: 'reference', primary_color: '#162f52', background_color: '#f7f7f7'}
   })}, undefined, {path: photo, mimetype: 'image/jpeg'});
   assert.equal(result.status, 200, JSON.stringify(result.body));
   assert.equal(api.files.has(photo), false);
@@ -213,8 +213,10 @@ test('P-Image analyzes the scene and uploaded style independently and uses the p
   assert.equal(styleAnalyses.length, 1);
   assert.deepEqual([...styleAnalyses[0].input.images], [`data:image/jpeg;base64,${Buffer.from('pixel style').toString('base64')}`]);
   const [standard, cutout] = api.calls.filter(call => call.model === pImage).map(call => call.input);
-  assert.equal(standard.prompt, `${pImageStyle.look}\n\n${scene} in butter yellow`);
-  assert.equal(cutout.prompt, `${pImageStyle.cutout} Uniform #f7f7f7 (rgb 247, 247, 247) backdrop to all edges.\n\nSeparate ${scene} from #f7f7f7 (rgb 247, 247, 247)`);
+  assert.ok(standard.prompt.startsWith(pImageStyle.look));
+  assert.ok(standard.prompt.endsWith(`${scene} in #162f52 (rgb 22, 47, 82)`));
+  assert.ok(cutout.prompt.startsWith(`${pImageStyle.cutout} Uniform #f7f7f7 (rgb 247, 247, 247) backdrop to all edges.`));
+  assert.ok(cutout.prompt.endsWith(`Separate ${scene} from #f7f7f7 (rgb 247, 247, 247)`));
   for (const input of [standard, cutout]) {
     assert.equal(input.thinking, 'very low');
     assert.equal(input.prompt_upsampling, false);
@@ -229,7 +231,7 @@ test('Ideogram previews use selected colors with a style image in single and bat
     prompt: 'Layered ink collage in {{primary_color}}, {{secondary_color}}, and {{accent_color}}.',
     prompt_removebg: 'Layered ink collage with a clear outline.'
   }));
-  const settings = {palette_mode: 'custom', primary_color: '#162f52', secondary_color: '#759c75', accent_color: '#c23576', background_color: '#f7e6d5'};
+  const settings = {primary_color: '#162f52', secondary_color: '#759c75', accent_color: '#c23576', background_color: '#f7e6d5'};
 
   for (const [route, body, modelStyles] of [
     ['/api/generate-preview', {...styles[0], style_image: reference}, styles.slice(0, 1)],
@@ -285,7 +287,8 @@ test('P-Image uses the sample subject when a style image is the only reference',
   });
   assert.equal(result.status, 200, JSON.stringify(result.body));
   assert.deepEqual(api.calls.map(call => call.model), ['google/gemini-3.1-pro', pImage]);
-  assert.equal(api.calls[1].input.prompt, `${pImageStyle.look}\n\na luxury perfume bottle\n\nMatte ink on paper`);
+  assert.ok(api.calls[1].input.prompt.startsWith(pImageStyle.look));
+  assert.ok(api.calls[1].input.prompt.endsWith('a luxury perfume bottle\n\nMatte ink on paper'));
 });
 
 test('direct Z-Image previews use the same subject details and original image for both variants', async () => {
@@ -336,7 +339,7 @@ test('Ideogram 4.6 sends the reference to both previews without a scene descript
     assert.deepEqual(input.images, [`data:image/png;base64,${Buffer.from('image').toString('base64')}`]);
     assert.equal(input.size, 'source');
     assert.equal(input.strength, undefined);
-    assert.match(input.prompt, /^Restyle the source image/);
+    assert.match(input.prompt, /Restyle the source image/);
   }
   assert.match(api.calls[0].input.prompt, /the scene in the source image in blue ink/);
   assert.match(api.calls[1].input.prompt, /uniform white backdrop/);
@@ -386,9 +389,9 @@ test('Ideogram 4.6 uses an uploaded style photo in both variants before saving t
     assert.equal(input.quality, 'very_low');
     assert.equal(input.size, 'source');
     assert.match(input.prompt, /Image 2 is the visual style reference/);
-    assert.doesNotMatch(input.prompt, /#162f52/);
+    assert.match(input.prompt, /#162f52/);
   }
-  assert.match(api.calls[0].input.prompt, /in warm style-reference primary hue/);
+  assert.match(api.calls[0].input.prompt, /in warm #162f52 \(rgb 22, 47, 82\)/);
   assert.match(api.calls[1].input.prompt, /uniform #f7f7f7 \(rgb 247, 247, 247\) backdrop/);
 });
 
@@ -401,7 +404,7 @@ test('Ideogram 4.6 can use the style image as the only visual reference', async 
   assert.equal(api.calls.length, 1);
   const {input} = api.calls[0];
   assert.deepEqual(input.images, ['https://example.test/inks.png']);
-  assert.match(input.prompt, /^Image 1 is the visual style reference\. Create a new image of a luxury perfume bottle/);
+  assert.match(input.prompt, /Image 1 is the visual style reference\. Create a new image of a luxury perfume bottle/);
   assert.equal(input.size, 'auto');
 });
 test('batch previews reuse one description per model in direct mode', async () => {
@@ -459,7 +462,10 @@ test('previews without references keep the selected text-to-image model; invalid
   }
   assert.equal((await api.request('post', '/api/generate-preview', {model: 'bad', prompt: 'A cat'})).status, 400);
   assert.equal(api.calls.length, 3);
-  assert.deepEqual(api.calls.at(-1).input, {prompt: 'A cat', quality: 'very_low', size: 'auto'});
+  const {prompt, ...input} = api.calls.at(-1).input;
+  assert.ok(prompt.endsWith('A cat'));
+  assert.match(prompt, /deep navy blue as the dominant color/);
+  assert.deepEqual(input, {quality: 'very_low', size: 'auto'});
 });
 
 test('preview dimensions keep the previous 1024 pixel limit', async () => {

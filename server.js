@@ -303,14 +303,14 @@ COLOR PLACEMENT — Apply these rules to all four prompt variants:
 - Keep each variable tied to the same role across variants. If its area is removed, drop that placement instead of moving the color to a different element. Use {{background_color}} only for the compositing surface. Before returning the JSON, check each variant against the number of hue families observed in the reference.`;
 
 const IDEOGRAM_4_6_STYLE_PROMPT_RULES = `
-Write four reusable English prompt strings for Ideogram 4.6 in clear, active instructions. Use the literal {{subject}} for the scene and {{background_color}} for the solid cutout surface. Describe the reference's actual palette with concrete color names, saturation, tonal relationships and coverage.
+Write four reusable English prompt strings for Ideogram 4.6 in clear, active instructions. Use the literal {{subject}} for the scene and {{background_color}} for the solid cutout surface. Use {{primary_color}} where the dominant style color belongs. Map any distinct contrasting accent in the reference to {{accent_color}} and describe exactly where it appears. Keep the saturation, tonal relationships and coverage of the reference. Name the original hues in the style description and use the color variables in the generation prompts.
 
-- "prompt": put {{subject}} on its own line. Follow it with an instruction to re-create the scene in the exact visual medium. Give a concrete action to reproduce the most characteristic effect. Explain its strength, scale and placement, and tell the generator to introduce suitable peripheral shapes or change secondary details when needed to make it visible. For a slow shutter look, instruct the model to add broad ghosted trails sweeping through the foreground and edges, around a still, sharp center. Preserve the subject's identity and framing. Give an explicit instruction to recolor the scene across the entire frame, including objects with originally different colors, into the reference palette. Finish with the edge and surface treatment that identify the reference.
+- "prompt": put {{subject}} on its own line. Follow it with an instruction to re-create the scene in the exact visual medium. Give a concrete action to reproduce the most characteristic effect. Explain its strength, scale and placement, and tell the generator to introduce suitable peripheral shapes or change secondary details when needed to make it visible. For a slow shutter look, instruct the model to add broad ghosted trails sweeping through the foreground and edges, around a still, sharp center. Preserve the subject's identity and framing. Use the color variables to place the palette across the styled areas. Finish with the edge and surface treatment that identify the reference.
 - "prompt_removebg": put {{subject}} on its own line. Apply the same palette and surface treatment to the main subjects. Keep their outlines readable and isolate them against a clean uniform {{background_color}} backdrop that extends to all edges.
 - "background_prompt": specify how to render a subject-free environment with the reference's medium, palette and texture. Leave the foreground open. Omit {{subject}}.
 - "background_prompt_removebg": direct the same rendering into a foreground overlay around the edges with an open center, and describe its transition to {{background_color}}. Omit {{subject}}.
 
-Use the reference's actual color intensity and lighting. For a muted reference, explicitly reduce the saturation of vivid source objects and map their colors into the reference palette. Describe light by its visible softness, warmth and contrast. Prefer precise actions such as "Rephotograph", "Regrade", "Redraw" or "Rebuild". Keep each variant concise and portable across scenes.`;
+Use the reference's actual color intensity and lighting. For a muted reference, describe the muted tints and shades of the applicable color variables. Describe light by its visible softness, warmth and contrast. Prefer precise actions such as "Rephotograph", "Regrade", "Redraw" or "Rebuild". Keep each variant concise and portable across scenes.`;
 
 const Z_IMAGE_TURBO_STYLE_PROMPT_RULES = `
 Write four reusable English prompt strings for Z-Image Turbo. Describe the finished image in detailed, concrete sentences. Specify visible characteristics such as the thickness and regularity of contours, the shape and density of marks, the direction and hardness of shadows, and the scale and distribution of texture when they distinguish the reference style. Describe the intended appearance affirmatively, for example "uniform flat color fills" or "an open, empty foreground." Avoid negative-prompt blocks, tag lists, weighting syntax, quality labels, and abstract comparisons. Only the outer response is JSON.
@@ -345,8 +345,8 @@ Also include a "video" object with reusable video guidance for this visual style
 Return ONLY the raw JSON. No markdown, no code fences, no extra text.`;
 
 function styleAnalysisPrompt(model) {
-  if (model === IDEOGRAM_4_6_STYLE_MODEL) return STYLE_ANALYSIS_PROMPT + IDEOGRAM_4_6_STYLE_PROMPT_RULES + STYLE_METADATA_PROMPT;
-  const rules = model === DEFAULT_STYLE_MODEL ? Z_IMAGE_TURBO_STYLE_PROMPT_RULES : IDEOGRAM_STYLE_PROMPT_RULES;
+  const rules = model === IDEOGRAM_4_6_STYLE_MODEL ? IDEOGRAM_4_6_STYLE_PROMPT_RULES
+    : model === DEFAULT_STYLE_MODEL ? Z_IMAGE_TURBO_STYLE_PROMPT_RULES : IDEOGRAM_STYLE_PROMPT_RULES;
   return STYLE_ANALYSIS_PROMPT + STYLE_ANALYSIS_COLOR_RULES + rules + STYLE_METADATA_PROMPT;
 }
 
@@ -602,21 +602,15 @@ Use generic terms such as forms, main subjects, edges, background and foreground
 
 Write a "look" of 40 to 65 words in English. Start with the distinctive medium and strongest effect. For motion blur, name the relationship between sharp details and broad ghosted trails and their placement. For a layered illustration, describe the kind, size and placement of overlays. Match the actual visual saturation.
 
-Write a short "cutout" that describes the same treatment on the main subjects. Let the individual preview set the backdrop. Return only JSON with "look", "cutout", and a "palette" object containing "primary_color", "secondary_color" and "accent_color" as concise, concrete color phrases. Keep these fields wholly reusable for new scenes.`;
+Write a short "cutout" that describes the same treatment on the main subjects. Let the individual preview set the backdrop. Return only JSON with "look" and "cutout". Keep both fields wholly reusable for new scenes.`;
 
 async function analyzePImageStyle(image, previewSettings) {
-  const prompt = previewSettings.palette_mode === 'custom'
-    ? `${P_IMAGE_VISUAL_STYLE_PROMPT}\n\nRecolor the visual treatment before describing it. ${previewPaletteInstruction(previewSettings)} Use ordinary color names that match these values in "look", "cutout" and "palette". Keep the medium, lighting, textures and placement of the marks from the reference.`
-    : P_IMAGE_VISUAL_STYLE_PROMPT;
-  const { look, cutout, palette } = await callGemini(prompt, image);
+  const prompt = `${P_IMAGE_VISUAL_STYLE_PROMPT}\n\nRecolor the visual treatment before describing it. ${previewPaletteInstruction(previewSettings)} Use ordinary color names that match these values in "look" and "cutout". Keep the medium, lighting, textures and placement of the marks from the reference.`;
+  const { look, cutout } = await callGemini(prompt, image);
   if (typeof look !== 'string' || !look.trim() || typeof cutout !== 'string' || !cutout.trim()) {
     throw new Error("Le modèle d'analyse n'a pas décrit le rendu du style.");
   }
-  const colors = {};
-  for (const key of ['primary_color', 'secondary_color', 'accent_color']) {
-    if (typeof palette?.[key] === 'string' && palette[key].trim()) colors[key] = palette[key].trim();
-  }
-  return { look: look.trim(), cutout: cutout.trim(), colors };
+  return { look: look.trim(), cutout: cutout.trim() };
 }
 
 const PREVIEW_PROMPT_CHAR_LIMIT = 3500;
@@ -633,11 +627,6 @@ const DEFAULT_PREVIEW_SETTINGS = {
 const PROMPT_VARIABLE_FALLBACKS = {
   mood: 'cinematic and polished',
   lighting: 'natural directional light matching the described scene',
-};
-const STYLE_REFERENCE_PALETTE = {
-  primary_color: 'style-reference primary hue',
-  secondary_color: 'style-reference supporting hue',
-  accent_color: 'style-reference accent hue',
 };
 
 function normalizePromptText(value) {
@@ -689,7 +678,6 @@ function describeColor(value) {
 
 function getPreviewSettings(input = {}) {
   const settings = { ...DEFAULT_PREVIEW_SETTINGS };
-  settings.palette_mode = input.palette_mode === 'custom' ? 'custom' : 'reference';
   for (const key of ['primary_color', 'accent_color', 'secondary_color', 'background_color']) {
     if (typeof input[key] === 'string' && input[key].trim()) {
       settings[key] = describeColor(input[key]);
@@ -708,15 +696,13 @@ function previewPaletteInstruction({ primary_color, secondary_color, accent_colo
 function formatPreviewPrompt(rawPrompt, reference, previewSettings, model, cutout) {
   const template = String(rawPrompt || '');
   const { image, styleImage, subject = previewSettings.subject } = reference;
-  const useReferencePalette = styleImage && previewSettings.palette_mode === 'reference';
-  const stylePrompt = resolvePromptVariables(template, { ...previewSettings, ...(useReferencePalette && STYLE_REFERENCE_PALETTE), subject });
+  const stylePrompt = resolvePromptVariables(template, { ...previewSettings, subject });
   let prompt = stylePrompt;
   if (styleImage) {
     const references = image
       ? 'Image 1 is the scene to transform. Keep its main subjects, their poses, the recognizable composition and any readable text. Image 2 is the visual style reference.'
       : `Image 1 is the visual style reference. Create a new image of ${subject}.`;
-    const colorTreatment = useReferencePalette ? 'Bring existing colors into the reference palette and level of saturation. ' : '';
-    const treatment = `Re-create the visuals in the reference style. ${colorTreatment}Match its contrast, light, texture and rendering techniques. Use the reference for its visual treatment only. Make its strongest effects clearly visible.`;
+    const treatment = 'Re-create the visuals in the reference style. Match its contrast, light, texture and rendering techniques. Use the reference for its visual treatment only. Make its strongest effects clearly visible.';
     const framing = cutout
       ? `Apply the treatment to the main subjects. Isolate them against a uniform ${previewSettings.background_color} backdrop that fills the entire background.`
       : 'Carry the treatment across the full frame. Adapt peripheral details to reproduce the signature effects of the style.';
@@ -757,11 +743,8 @@ async function generatePreviewImage(prompt, reference, previewSettings, model) {
 async function generateStylePreviews(style, reference, previewSettings, model) {
   const templates = [style.prompt, style.prompt_removebg].filter(Boolean);
   const { styleAnalysis } = reference;
-  const useCustomPalette = previewSettings.palette_mode === 'custom';
-  const settings = styleAnalysis
-    ? { ...previewSettings, ...(!useCustomPalette && styleAnalysis.colors), promptUpsampling: false }
-    : previewSettings;
-  const palette = useCustomPalette && (model === IDEOGRAM_STYLE_MODEL || model === IDEOGRAM_4_6_STYLE_MODEL)
+  const settings = styleAnalysis ? { ...previewSettings, promptUpsampling: false } : previewSettings;
+  const palette = model === IDEOGRAM_STYLE_MODEL || model === IDEOGRAM_4_6_STYLE_MODEL
     ? previewPaletteInstruction(settings)
     : '';
   const promptReference = styleAnalysis ? { ...reference, subject: reference.subject ?? settings.subject } : reference;

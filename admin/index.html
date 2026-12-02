@@ -6,7 +6,7 @@
   <title>Style Manager</title>
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
-  <link rel="stylesheet" href="style.css?v=5">
+  <link rel="stylesheet" href="style.css?v=6">
 </head>
 <body>
   <div id="app">
@@ -54,23 +54,16 @@
 
     <section class="global-preview-settings">
       <label>
-        Palette Ideogram
-        <select id="preview-setting-palette">
-          <option value="reference">Image de style</option>
-          <option value="custom">Couleurs choisies</option>
-        </select>
-      </label>
-      <label>
         Couleur principale
-        <input type="color" id="preview-setting-primary-color" value="#0b1f46" data-palette-color>
+        <input type="color" id="preview-setting-primary-color" value="#0b1f46">
       </label>
       <label>
         Accent
-        <input type="color" id="preview-setting-accent-color" value="#d4af37" data-palette-color>
+        <input type="color" id="preview-setting-accent-color" value="#d4af37">
       </label>
       <label>
         Secondaire
-        <input type="color" id="preview-setting-secondary-color" value="#fffff0" data-palette-color>
+        <input type="color" id="preview-setting-secondary-color" value="#fffff0">
       </label>
       <label>
         Fond (détourage)
@@ -273,6 +266,6 @@
     <div id="toast" class="toast"></div>
   </div>
 
-  <script src="app.js?v=9"></script>
+  <script src="app.js?v=10"></script>
 </body>
 </html>
