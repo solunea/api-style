@@ -132,19 +132,11 @@ app.put('/api/styles/:id', (req, res) => {
 
   const { title, description, description_en, description_fr, prompt, prompt_removebg, background_prompt, background_prompt_removebg, image, preview_image, preview_image_removebg, tags, variables, backgroundType, video, model } = req.body;
 
-  const generationModel = normalizeStyleModel(model === undefined ? styles[index].model : model);
-
-  // Delete old preview file if a new one is being set
-  const oldPreview = styles[index].preview_image;
-  if (preview_image !== undefined && preview_image !== oldPreview && oldPreview && oldPreview.startsWith('images/preview-')) {
-    const oldPath = join(__dirname, oldPreview);
-    if (existsSync(oldPath)) {
-      unlinkSync(oldPath);
-    }
-  }
+  const previous = styles[index];
+  const generationModel = normalizeStyleModel(model === undefined ? previous.model : model);
 
   styles[index] = {
-    ...styles[index],
+    ...previous,
     model: generationModel,
     ...(title !== undefined && { title }),
     ...(description !== undefined && { description }),
@@ -165,6 +157,7 @@ app.put('/api/styles/:id', (req, res) => {
 
   writeStyles(styles);
   buildApi(styles);
+  deleteUnusedPreviews([previous.preview_image, previous.preview_image_removebg], styles);
 
   res.json(styles[index]);
 });
@@ -256,13 +249,16 @@ app.post('/api/upscale-style-image', upload.single('image'), async (req, res) =>
     if (Math.max(result.width, result.height) <= longSide || Math.abs(result.width * height / (result.height * width) - 1) > 0.02) {
       throw new Error('Résolution ou proportions inattendues après agrandissement');
     }
-    const { data, info } = await upscaled.resize(target, target, { fit: 'inside' }).png().toBuffer({ resolveWithObject: true });
-    let updated = data;
+    let resized = upscaled.resize(target, target, { fit: 'inside' });
     if (metadata.hasAlpha && !result.hasAlpha) {
+      const { data, info } = await resized.png().toBuffer({ resolveWithObject: true });
       const alpha = await sharp(buffer).extractChannel('alpha').resize(info.width, info.height).png().toBuffer();
-      updated = await sharp(data).joinChannel(alpha).png().toBuffer();
+      resized = sharp(data).joinChannel(alpha);
     }
-    res.set({ 'X-Image-Width': String(info.width), 'X-Image-Height': String(info.height) }).type('png').send(updated);
+    const format = req.body.output_format === 'webp' ? 'webp' : 'png';
+    const encoded = format === 'webp' ? resized.webp({ quality: 90, alphaQuality: 100, smartSubsample: true }) : resized.png();
+    const { data, info } = await encoded.toBuffer({ resolveWithObject: true });
+    res.set({ 'X-Image-Width': String(info.width), 'X-Image-Height': String(info.height) }).type(format).send(data);
   } catch (err) {
     console.warn('Style image upscale failed:', err.message);
     res.status(502).json({ error: 'Impossible d’agrandir la référence avec P-Image Upscale.' });
@@ -757,15 +753,14 @@ async function generateStylePreviews(style, reference, previewSettings, model) {
       : '';
     return [[rendering, backdrop].filter(Boolean).join(' '), palette, prompt].filter(Boolean).join('\n\n');
   });
-  return Promise.all(prompts.map(prompt => generatePreviewImage(prompt, reference, settings, model)));
-}
-
-// Helper: delete old preview file if it exists
-function deleteOldPreview(previewPath) {
-  if (previewPath && previewPath.startsWith('images/preview-')) {
-    const oldPath = join(__dirname, previewPath);
-    if (existsSync(oldPath)) unlinkSync(oldPath);
+  const results = await Promise.allSettled(prompts.map(prompt => generatePreviewImage(prompt, reference, settings, model)));
+  const urls = results.filter(result => result.status === 'fulfilled').map(result => result.value);
+  const failed = results.find(result => result.status === 'rejected');
+  if (failed) {
+    deleteUnusedPreviews(urls);
+    throw failed.reason;
   }
+  return urls;
 }
 
 app.post('/api/generate-preview', upload.single('style_image'), async (req, res) => {
@@ -788,16 +783,14 @@ app.post('/api/generate-preview', upload.single('style_image'), async (req, res)
     // Auto-save on the style if style_id is provided
     if (style_id) {
       const styles = readStyles();
-      const idx = styles.findIndex((s) => s.id === style_id);
-      if (idx !== -1) {
-        deleteOldPreview(styles[idx].preview_image);
-        styles[idx].preview_image = previewUrl;
-        if (previewRemovebgUrl) {
-          deleteOldPreview(styles[idx].preview_image_removebg);
-          styles[idx].preview_image_removebg = previewRemovebgUrl;
-        }
+      const style = styles.find((s) => s.id === style_id);
+      if (style) {
+        const previous = [style.preview_image, style.preview_image_removebg];
+        style.preview_image = previewUrl;
+        if (previewRemovebgUrl) style.preview_image_removebg = previewRemovebgUrl;
         writeStyles(styles);
         buildApi(styles);
+        deleteUnusedPreviews(previous, styles);
       }
     }
 
@@ -820,6 +813,7 @@ app.post('/api/generate-all-previews', async (req, res) => {
     const styles = readStyles();
     const results = [];
     const errors = [];
+    const replacedPreviews = [];
     const CONCURRENCY = 5;
 
     // Reuse each model's prepared reference across styles and preview variants.
@@ -853,12 +847,9 @@ app.post('/api/generate-all-previews', async (req, res) => {
       for (const result of batchResults) {
         if (result.type === 'success') {
           const { style, previewUrl, previewRemovebgUrl } = result;
-          deleteOldPreview(style.preview_image);
+          replacedPreviews.push(style.preview_image, style.preview_image_removebg);
           style.preview_image = previewUrl;
-          if (previewRemovebgUrl) {
-            deleteOldPreview(style.preview_image_removebg);
-            style.preview_image_removebg = previewRemovebgUrl;
-          }
+          if (previewRemovebgUrl) style.preview_image_removebg = previewRemovebgUrl;
           results.push({ id: style.id, preview_image: previewUrl, preview_image_removebg: previewRemovebgUrl || '' });
         } else {
           errors.push(result.data);
@@ -870,6 +861,7 @@ app.post('/api/generate-all-previews', async (req, res) => {
 
     writeStyles(styles);
     buildApi(styles);
+    deleteUnusedPreviews(replacedPreviews, styles);
 
     res.json({
       message: `Généré ${results.length}/${styles.length} previews (en parallèle)`,
@@ -886,6 +878,30 @@ app.post('/api/generate-all-previews', async (req, res) => {
 function isPreviewImage(filename) {
   return /^preview-\d+-[a-z0-9]{0,4}\.(webp|png)$/.test(filename);
 }
+
+function deleteUnusedPreviews(urls, styles = []) {
+  const referencedNames = new Set(styles
+    .flatMap(style => [style.image, style.preview_image, style.preview_image_removebg])
+    .filter(url => typeof url === 'string')
+    .map(url => url.split(/[?#]/, 1)[0].split('/').pop()));
+  let deleted = 0;
+  for (const url of urls) {
+    if (typeof url !== 'string' || !url.startsWith('images/')) continue;
+    const filename = url.slice('images/'.length);
+    if (!isPreviewImage(filename) || referencedNames.has(filename)) continue;
+    const file = join(IMAGES_DIR, filename);
+    if (!existsSync(file)) continue;
+    unlinkSync(file);
+    deleted++;
+  }
+  return deleted;
+}
+
+app.delete('/api/previews', (req, res) => {
+  const urls = req.body?.urls;
+  if (!Array.isArray(urls)) return res.status(400).json({ error: 'Fournissez les chemins des aperçus à supprimer.' });
+  res.json({ deleted: deleteUnusedPreviews(urls, readStyles()) });
+});
 
 // GET list all preview images
 app.get('/api/previews', (req, res) => {
@@ -921,21 +937,7 @@ app.post('/api/push', async (req, res) => {
     buildApi(styles);
 
     // Cleanup orphaned preview files (not referenced by any style)
-    const allPreviewImages = new Set(
-      styles.flatMap(s => [s.image, s.preview_image, s.preview_image_removebg]).filter(Boolean)
-    );
-    const files = readdirSync(IMAGES_DIR);
-    let deletedCount = 0;
-    for (const file of files.filter(isPreviewImage)) {
-      const filePath = `images/${file}`;
-      if (!allPreviewImages.has(filePath)) {
-        const fullPath = join(IMAGES_DIR, file);
-        if (existsSync(fullPath)) {
-          unlinkSync(fullPath);
-          deletedCount++;
-        }
-      }
-    }
+    const deletedCount = deleteUnusedPreviews(readdirSync(IMAGES_DIR).map(file => `images/${file}`), styles);
     if (deletedCount > 0) {
       console.log(`Cleaned up ${deletedCount} orphaned preview files`);
     }

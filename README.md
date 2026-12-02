@@ -71,13 +71,15 @@ Ouvre http://localhost:3003 — permet de :
 
 Le sélecteur **Modèle de génération** définit le modèle du style pour ses images et ses décors. Les aperçus avec et sans fond utilisent ce choix. La génération en lot respecte le modèle de chaque style.
 
+Dans le formulaire, les aperçus générés sont temporaires jusqu’à l’enregistrement du style. **Annuler** supprime les fichiers générés pendant l’édition. Les fichiers utilisés par un style enregistré sont conservés.
+
 - **Ideogram 4.6** reçoit la scène de test choisie en haut de la page, l’image de style du formulaire et le prompt. Il conserve les proportions de la scène et reprend les effets visuels de l’image de style. Une image de style seule peut guider la génération du sujet d’exemple. La qualité d’aperçu est réglée sur `very_low`.
 - **P-Image Ideogram** analyse séparément la scène et l’image de style. Le rendu et la palette passent en tête du prompt, avant les détails de la scène. Les variantes avec et sans fond partagent cette analyse. Avec une image de style, la réécriture automatique du prompt est désactivée pour conserver ces instructions. Le modèle garde le réglage `very low`.
 - **Z-Image Turbo** reçoit en mode **Image directe** l'image originale et une courte description des traits distinctifs du sujet. Une seule analyse alimente les deux variantes d'aperçu et les styles Z-Image Turbo du lot. Si l'analyse échoue, la génération se poursuit à partir de l'image. Une **Force img2img** plus basse conserve davantage de détails de la référence.
 
 Ideogram 4.6 et P-Image Ideogram utilisent les couleurs **Principale**, **Secondaire** et **Accent** des réglages pour leurs aperçus. L’image de style guide le traitement visuel. **Fond (détourage)** règle la couleur du fond uniforme de la variante à détourer.
 
-Pour un nouveau style, le sélecteur **Côté long minimal de l’image de style** fixe la taille de l’image importée. Par défaut, P-Image Upscale agrandit les fichiers JPG, PNG ou WebP fixes sous **1 536 px** en conservant leurs proportions. L’analyse, l’aperçu et l’enregistrement partagent une seule préparation par image et par taille. **Taille originale** conserve le fichier importé.
+Pour un nouveau style, le sélecteur **Côté long minimal de l’image de style** fixe la taille de l’image importée. Par défaut, P-Image Upscale agrandit les fichiers JPG, PNG ou WebP fixes sous **1 536 px** en conservant leurs proportions. La référence agrandie est encodée en WebP (qualité 90) avec sa transparence. L’analyse, l’aperçu et l’enregistrement partagent une seule préparation par image et par taille. **Taille originale** conserve le fichier importé.
 
 Les routes de création/modification acceptent le champ `model`. Une création sans ce champ utilise Z-Image Turbo ; une modification sans ce champ conserve le choix existant. Une valeur non prise en charge renvoie une erreur 400. La route `/api/generate-preview` accepte aussi `model` pour tester un choix avant sauvegarde ; à défaut, elle utilise le modèle du `style_id`, puis Z-Image Turbo. Les exports liste et détail incluent ce champ.
 
@@ -155,7 +157,9 @@ let prompt = style.prompt
 | `PUT` | `/api/styles/:id` | Modifier un style |
 | `DELETE` | `/api/styles/:id` | Supprimer un style |
 | `POST` | `/api/upload` | Uploader une image |
+| `POST` | `/api/upscale-style-image` | Agrandir la référence. Le champ `output_format=webp` sélectionne le WebP. |
 | `POST` | `/api/analyze` | Analyser une image avec l'IA |
+| `DELETE` | `/api/previews` | Supprimer les fichiers d’aperçu transmis dans `urls` qui ne sont utilisés par aucun style |
 | `POST` | `/api/build` | Regénérer les fichiers API |
 | `POST` | `/api/push` | Build + commit + push GitHub |
 

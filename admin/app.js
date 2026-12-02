@@ -13,6 +13,7 @@ let deleteTargetId = null;
 let generatedPrompts = { standard: '', removebg: '' };
 let generatedBgPrompts = { standard: '', removebg: '' };
 let currentPromptMode = 'standard';
+let formPreviews = null;
 
 // --- Init ---
 document.addEventListener('DOMContentLoaded', () => {
@@ -402,12 +403,17 @@ function openModal(editId) {
     submitBtn.textContent = 'Créer le style';
   }
 
+  formPreviews = new Set();
   overlay.classList.add('open');
 }
 
 function closeModal(e) {
   if (e && e.target !== e.currentTarget) return;
+  if (!formPreviews || document.getElementById('form-submit-btn').disabled) return;
+  const previews = [...formPreviews];
+  formPreviews = null;
   document.getElementById('modal-overlay').classList.remove('open');
+  discardPreviews(previews);
 }
 
 function switchDescLang(lang) {
@@ -483,6 +489,7 @@ async function prepareStyleFile(file) {
         const formData = new FormData();
         formData.append('image', file);
         formData.append('min_side', String(target));
+        formData.append('output_format', 'webp');
         const res = await fetch(`${API}/api/upscale-style-image`, { method: 'POST', body: formData });
         if (res.status === 204) {
           if (styleImagePreparation === preparation) showUploadStatus();
@@ -492,11 +499,13 @@ async function prepareStyleFile(file) {
         const pixels = `${res.headers.get('X-Image-Width')} × ${res.headers.get('X-Image-Height')} px`;
         const name = file.name.replace(/\.[^.]*$/, '');
         const blob = await res.blob();
+        const extension = blob.type === 'image/webp' ? 'webp' : 'png';
         const suffix = Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
-        const upscaled = new File([blob], `${name}-${suffix}.png`, { type: blob.type });
+        const upscaled = new File([blob], `${name}-${suffix}.${extension}`, { type: blob.type });
         if (styleImagePreparation === preparation) {
-          renderUploadPreview(upscaled, `${file.name} agrandie à ${pixels}`);
-          showUploadStatus('success', `Référence agrandie à ${pixels} avec P-Image Upscale.`);
+          renderUploadPreview(upscaled, file.name);
+          const size = (upscaled.size / 1024).toLocaleString('fr-FR', { maximumFractionDigits: 1 });
+          showUploadStatus('success', `Référence agrandie à ${pixels} avec P-Image Upscale. ${extension.toUpperCase()} de ${size} Ko.`);
         }
         return upscaled;
       } catch {
@@ -558,8 +567,10 @@ async function handleSubmit(e) {
   let image = document.getElementById('form-image-url').value.trim();
 
   const submitBtn = document.getElementById('form-submit-btn');
+  if (submitBtn.disabled) return;
   submitBtn.disabled = true;
   submitBtn.textContent = 'Chargement...';
+  let saved = false;
 
   try {
     // Upload file if selected
@@ -590,8 +601,7 @@ async function handleSubmit(e) {
       showToast(`Style "${title}" créé`, 'success');
     }
 
-    closeModal();
-    await loadStyles();
+    saved = true;
   } catch (err) {
     showToast(err.message, 'error');
 
@@ -603,6 +613,10 @@ async function handleSubmit(e) {
   } finally {
     submitBtn.disabled = false;
     submitBtn.textContent = editingId ? 'Enregistrer' : 'Créer le style';
+  }
+  if (saved) {
+    closeModal();
+    await loadStyles();
   }
 }
 
@@ -723,7 +737,25 @@ async function handleRefFileSelect(e) {
   }
 }
 
+async function discardPreviews(urls) {
+  if (urls.length === 0) return;
+  try {
+    const res = await fetch(`${API}/api/previews`, {
+      method: 'DELETE',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ urls }),
+      keepalive: true,
+    });
+    if (res.ok) return;
+  } catch (error) {
+    console.error('Preview cleanup failed:', error);
+  }
+  showToast('Impossible de supprimer les aperçus temporaires.', 'error');
+}
+
 async function generatePreview() {
+  const previews = formPreviews;
+  if (!previews) return;
   const prompt = generatedPrompts.standard.trim();
   const promptRemovebg = generatedPrompts.removebg.trim();
   if (!prompt) return showToast('Remplissez d\'abord le prompt', 'error');
@@ -745,14 +777,20 @@ async function generatePreview() {
     const body = { prompt, model: document.getElementById('form-model').value, mode, preview_settings: getPreviewSettings() };
     if (promptRemovebg) body.prompt_removebg = promptRemovebg;
     if (referenceImage) body.reference_image = referenceImage;
-    if (styleId) body.style_id = styleId;
 
     let styleImage;
     if (body.model === 'ideogram-ai/ideogram-4-6' || body.model === 'prunaai/p-image-ideogram') {
-      styleImage = document.getElementById('tab-upload').style.display === 'none'
-        ? document.getElementById('form-image-url').value.trim()
-        : await prepareStyleFile(getUploadedStyleFile());
+      const file = getUploadedStyleFile();
+      if (file) {
+        styleImage = await prepareStyleFile(file);
+      } else if (document.getElementById('tab-upload').style.display === 'none') {
+        styleImage = document.getElementById('form-image-url').value.trim();
+      } else {
+        styleImage = allStyles.find(style => style.id === styleId)?.image;
+      }
     }
+    if (previews !== formPreviews) return;
+
     let request = { method: 'POST', headers: { 'Content-Type': 'application/json' } };
     if (styleImage instanceof File) {
       const formData = new FormData();
@@ -771,6 +809,13 @@ async function generatePreview() {
     }
 
     const data = await res.json();
+    const urls = [data.url, data.url_removebg].filter(Boolean);
+    if (previews !== formPreviews) {
+      await discardPreviews(urls);
+      return;
+    }
+    for (const url of urls) previews.add(url);
+
     document.getElementById('preview-image').src = data.url;
     document.getElementById('form-preview-image').value = data.url;
     if (data.url_removebg) {
@@ -781,13 +826,15 @@ async function generatePreview() {
       document.getElementById('preview-removebg-wrap').style.display = 'none';
     }
     container.style.display = '';
-    showToast('Aperçus générés et enregistrés', 'success');
+    showToast('Aperçus générés', 'success');
   } catch (err) {
-    showToast(err.message, 'error');
+    if (previews === formPreviews) showToast(err.message, 'error');
   } finally {
-    btn.disabled = false;
-    btn.innerHTML = '🖼️ Générer un aperçu';
-    loading.style.display = 'none';
+    if (previews === formPreviews) {
+      btn.disabled = false;
+      btn.textContent = '🖼️ Générer un aperçu';
+      loading.style.display = 'none';
+    }
   }
 }
 
@@ -804,6 +851,9 @@ function usePreviewAsImage() {
 }
 
 function resetPreviewSection() {
+  const btn = document.getElementById('generate-preview-btn');
+  btn.disabled = false;
+  btn.textContent = '🖼️ Générer un aperçu';
   document.getElementById('preview-section').style.display = 'none';
   document.getElementById('preview-container').style.display = 'none';
   document.getElementById('preview-loading').style.display = 'none';

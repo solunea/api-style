@@ -18,7 +18,7 @@ const pImageStyle = {
 };
 
 // Exercise the real routes and export builder against in-memory storage and Replicate.
-function server(styles = [], { failSubjectDescription = false, generatedImage = new ArrayBuffer(8) } = {}) {
+function server(styles = [], { failSubjectDescription = false, failPreviewPrompt, generatedImage = new ArrayBuffer(8) } = {}) {
   const files = new Map([
     [path.join(root, 'data', 'styles.json'), JSON.stringify(styles)],
     [path.join(root, reference), Buffer.from('image')]
@@ -39,6 +39,7 @@ function server(styles = [], { failSubjectDescription = false, generatedImage = 
       }
       return [scene];
     }
+    if (failPreviewPrompt && input.prompt.includes(failPreviewPrompt)) throw new Error('Preview unavailable');
     return ['https://example.test/image.webp'];
   }};
   replicate.files = {create: async image => {
@@ -67,7 +68,7 @@ function server(styles = [], { failSubjectDescription = false, generatedImage = 
         status(code) {result.status = code; return this;},
         sendStatus(code) {result.status = code;},
         set(headers) {result.headers = headers; return this;},
-        type() {return this;},
+        type(format) {result.format = format; return this;},
         send(data) {result.body = data;},
         json(data) {result.body = JSON.parse(JSON.stringify(data));}
       };
@@ -88,24 +89,35 @@ test('only a style reference below the requested long side goes through P-Image 
     width: 736, height: 920, channels: 4, background: {r: 80, g: 100, b: 125, alpha: 0.5}
   }}).png().toBuffer();
   api.files.set(pathname, transparent);
-  const upscaled = await api.request('post', '/api/upscale-style-image', {min_side: '1536'}, undefined, file);
+  const upscaled = await api.request('post', '/api/upscale-style-image', {min_side: '1536', output_format: 'webp'}, undefined, file);
   assert.equal(upscaled.status, 200);
+  assert.equal(upscaled.format, 'webp');
   const [prediction] = api.calls;
   assert.equal(prediction.model, 'prunaai/p-image-upscale');
   assert.equal(prediction.input.upscale_mode, 'factor');
   assert.equal(prediction.input.factor, 1536 / 920);
   assert.equal(prediction.input.enhance_realism, false);
   assert.equal(prediction.input.enhance_details, false);
-  const {width, height, hasAlpha} = await sharp(upscaled.body).metadata();
-  assert.deepEqual([width, height], [1231, 1536]);
+  assert.equal(prediction.input.output_format, 'png');
+  const {width, height, format, hasAlpha} = await sharp(upscaled.body).metadata();
+  assert.deepEqual([width, height, format], [1231, 1536, 'webp']);
   assert.equal(hasAlpha, true);
+  const alphaPixel = await sharp(upscaled.body).extract({left: 0, top: 0, width: 1, height: 1}).extractChannel('alpha').raw().toBuffer();
+  assert.equal(alphaPixel[0], 128);
   assert.equal(api.files.has(pathname), false);
 
+  api.files.set(pathname, transparent);
+  const legacy = await api.request('post', '/api/upscale-style-image', {min_side: '1536'}, undefined, file);
+  assert.equal(legacy.status, 200);
+  assert.equal(legacy.format, 'png');
+  assert.equal((await sharp(legacy.body).metadata()).format, 'png');
+  assert.ok(upscaled.body.length < legacy.body.length);
+
   api.files.set(pathname, await png(1600, 900));
-  const unchanged = await api.request('post', '/api/upscale-style-image', {min_side: '1536'}, undefined, file);
+  const unchanged = await api.request('post', '/api/upscale-style-image', {min_side: '1536', output_format: 'webp'}, undefined, file);
   assert.equal(unchanged.status, 204);
   assert.equal(api.files.has(pathname), false);
-  assert.equal(api.calls.length, 1);
+  assert.equal(api.calls.length, 2);
 });
 
 test('creation, partial update, validation and JSON exports retain each style model', async () => {
@@ -349,6 +361,45 @@ test('Ideogram 4.6 sends the reference to both previews without a scene descript
   api.files.set(path.join(root, 'images', 'preview-source.png'), Buffer.from('source'));
   const previews = await api.request('get', '/api/previews');
   assert.deepEqual(previews.body.map(preview => preview.url).sort(), paths);
+  const saved = await api.request('get', '/api/styles/:id', {}, 'style');
+  assert.equal(saved.body.preview_image, result.body.url);
+  assert.equal(saved.body.preview_image_removebg, result.body.url_removebg);
+});
+
+test('discarding draft previews keeps saved images and unrelated files', async () => {
+  const savedPreview = 'images/preview-101-a.png';
+  const savedCutout = 'images/preview-102-b.webp';
+  const styleImage = 'images/preview-103-c.png';
+  const unrelatedPreview = 'images/preview-104-d.webp';
+  const api = server([{
+    id: 'style', image: `https://example.test/${styleImage}?v=1`, preview_image: savedPreview, preview_image_removebg: savedCutout,
+  }]);
+  for (const url of [savedPreview, savedCutout, styleImage, unrelatedPreview]) {
+    api.files.set(path.join(root, url), Buffer.from('keep'));
+  }
+  const generated = await api.request('post', '/api/generate-preview', {
+    model: ideogram46, prompt: 'Ink illustration', prompt_removebg: 'Ink cutout',
+  });
+  assert.equal(generated.status, 200);
+  const draftUrls = [generated.body.url, generated.body.url_removebg];
+  const discard = await api.request('delete', '/api/previews', {
+    urls: [...draftUrls, savedPreview, savedCutout, styleImage, reference, 'images/../data/styles.json'],
+  });
+  assert.deepEqual(discard.body, {deleted: 2});
+  assert.ok(draftUrls.every(url => !api.files.has(path.join(root, url))));
+  assert.ok([savedPreview, savedCutout, styleImage, unrelatedPreview, reference, 'data/styles.json']
+    .every(url => api.files.has(path.join(root, url))));
+  assert.deepEqual((await api.request('delete', '/api/previews', {urls: draftUrls})).body, {deleted: 0});
+});
+
+test('a failed preview pair removes any generated file from that request', async () => {
+  const api = server([], { failPreviewPrompt: 'Ink cutout' });
+  const result = await api.request('post', '/api/generate-preview', {
+    model: ideogram46, prompt: 'Ink illustration', prompt_removebg: 'Ink cutout',
+  });
+  assert.equal(result.status, 500);
+  assert.match(result.body.error, /Preview unavailable/);
+  assert.deepEqual((await api.request('get', '/api/previews')).body, []);
 });
 
 test('Ideogram 4.6 uploads a large local reference once for a batch and reuses it for each variant', async () => {
