@@ -1,0 +1,39 @@
+{
+  "id": "marker-overlay",
+  "model": "ideogram-ai/ideogram-4-6",
+  "title": "Marker Overlay",
+  "description": "Un style mixte ludique qui combine une photographie de studio nette et doucement éclairée avec des gribouillis audacieux au marqueur numérique. Des couleurs primaires vibrantes (rouge, bleu et jaune) sont dessinées directement sur les sujets photographiques sous forme de contours, d'embellissements et d'illustrations naïves, créant un contraste saisissant entre le photoréalisme 3D et l'art graphique 2D.",
+  "description_en": "A playful mixed-media style that combines crisp, softly lit studio photography with bold, flat digital marker doodles. Vibrant primary colors—red, blue, and yellow—are drawn directly over the photographic subjects as outlines, embellishments, and naive illustrations, creating a striking contrast between 3D photorealism and 2D graphic art.",
+  "description_fr": "Un style mixte ludique qui combine une photographie de studio nette et doucement éclairée avec des gribouillis audacieux au marqueur numérique. Des couleurs primaires vibrantes (rouge, bleu et jaune) sont dessinées directement sur les sujets photographiques sous forme de contours, d'embellissements et d'illustrations naïves, créant un contraste saisissant entre le photoréalisme 3D et l'art graphique 2D.",
+  "prompt": "{{subject}}\nRender as a mixed-media photo-illustration. Rephotograph the scene as a crisp, high-quality studio photograph with soft, even lighting, natural textures, and a soft baby-blue background. Superimpose thick, flat, opaque digital marker doodles over the photograph in vibrant primary red, ultramarine blue, and golden yellow. Draw these playful elements directly onto the scene as bold outlines tracing the subject, floating naive illustrations, and decorative patterns. The doodles must have completely flat colors with no shading or cast shadows, creating a sharp juxtaposition between the photorealistic base and the 2D graphic overlays.",
+  "prompt_removebg": "{{subject}}\nRender as a mixed-media photo-illustration isolated on a clean, uniform {{background_color}} backdrop that extends to all edges. Rebuild the core as a crisp, high-quality studio photograph with soft, even lighting and natural textures. Superimpose thick, flat, opaque digital marker doodles over the photographic subject in vibrant primary red, ultramarine blue, and golden yellow. Draw these playful elements directly onto the subject as bold outlines, floating naive illustrations, and decorative patterns. The doodles must remain completely flat and unshaded, contrasting sharply with the realistic photography.",
+  "background_prompt": "A completely empty studio photography set featuring a soft, flat baby-blue background. Superimpose thick, flat, opaque digital marker doodles over the empty space in vibrant primary red, ultramarine blue, and golden yellow. Draw these playful elements as bold abstract squiggles, radiating lines, and simple naive illustrations floating in the air. The doodles must have completely flat colors with no shading or cast shadows, creating a sharp juxtaposition between the realistic photographic lighting of the backdrop and the 2D graphic overlays.",
+  "background_prompt_removebg": "An open central space framed by thick, flat, opaque digital marker doodles in vibrant primary red, ultramarine blue, and golden yellow, isolated against a clean, uniform {{background_color}} backdrop. The playful hand-drawn elements form a border of bold abstract squiggles, simple naive illustrations, and radiating lines, rendered with unshaded, flat colors as if drawn onto a clear glass overlay framing the empty center.",
+  "variables": [
+    "subject",
+    "background_color"
+  ],
+  "image": "images/ef76f0269eb21ddd40a30b275b6ae8b2.jpg",
+  "preview_image": "images/preview-1796214022455-elq3.png",
+  "preview_image_removebg": "images/preview-1796214020879-jcyq.png",
+  "tags": [
+    "mixed-media",
+    "photo-illustration",
+    "doodle-overlay",
+    "digital-marker",
+    "primary-colors",
+    "photography",
+    "drawing",
+    "playful",
+    "colorful",
+    "contrast"
+  ],
+  "video": {
+    "motion": "The underlying photographic elements move with smooth, cinematic realism, while the overlaid digital doodles animate with a playful, slightly jittery stop-motion or 'boiling' effect, tracking dynamically with the subjects.",
+    "camera": "A locked-off or slowly drifting studio camera that allows the playful interaction between the realistic subjects and the 2D graphic doodles to take center stage.",
+    "temporal_texture": "The photorealistic lighting and textures remain perfectly stable, while the flat primary-colored marker strokes exhibit a slight frame-by-frame edge boil, maintaining their unshaded, opaque 2D quality.",
+    "avoid": "Avoid applying 3D lighting, shadows, or gradients to the drawn doodles, and prevent the photorealistic elements from looking painted, illustrated, or stylized."
+  },
+  "backgroundType": 1,
+  "createdAt": "2026-12-02T12:20:37.074Z"
+}
