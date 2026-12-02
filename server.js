@@ -2,6 +2,7 @@ import 'dotenv/config';
 import express from 'express';
 import cors from 'cors';
 import multer from 'multer';
+import { randomUUID } from 'node:crypto';
 import { readFileSync, writeFileSync, existsSync, mkdirSync, unlinkSync, copyFileSync, readdirSync, statSync } from 'fs';
 import { join, dirname, extname, sep } from 'path';
 import { fileURLToPath } from 'url';
@@ -18,18 +19,21 @@ const API_DIR = join(__dirname, 'api');
 const STYLES_DIR = join(API_DIR, 'styles');
 const IMAGES_DIR = join(__dirname, 'images');
 const UPLOAD_DIR = join(__dirname, 'uploads');
+const DRAFT_IMAGES_DIR = join(UPLOAD_DIR, 'draft-images');
 
 if (!existsSync(IMAGES_DIR)) mkdirSync(IMAGES_DIR, { recursive: true });
 if (!existsSync(UPLOAD_DIR)) mkdirSync(UPLOAD_DIR, { recursive: true });
+if (!existsSync(DRAFT_IMAGES_DIR)) mkdirSync(DRAFT_IMAGES_DIR, { recursive: true });
 
 const upload = multer({ dest: UPLOAD_DIR });
 const app = express();
 const replicate = new Replicate();
+const styleDrafts = new Map();
 
 app.use(cors());
 app.use(express.json());
 app.use(express.static(join(__dirname, 'admin')));
-app.use('/images', express.static(IMAGES_DIR));
+app.use('/images', express.static(IMAGES_DIR), express.static(DRAFT_IMAGES_DIR));
 
 // --- Helpers ---
 
@@ -39,6 +43,77 @@ function readStyles() {
 
 function writeStyles(styles) {
   writeFileSync(DATA_FILE, JSON.stringify(styles, null, 2));
+}
+
+function draftForRequest(req) {
+  const id = req.get('X-Style-Draft');
+  if (!id) return undefined;
+  const draft = styleDrafts.get(id);
+  if (!draft) throw Object.assign(new Error('Ce formulaire de style est fermé.'), { status: 410 });
+  return draft;
+}
+
+function styleWorkSignal(res, draft) {
+  const request = new AbortController();
+  if (res.destroyed) request.abort();
+  res.once('close', () => {
+    if (!res.writableFinished) request.abort();
+  });
+  return draft ? AbortSignal.any([request.signal, draft.controller.signal]) : request.signal;
+}
+
+function canceledStyleWork(res, signal) {
+  if (!signal?.aborted) return false;
+  if (!res.destroyed) res.sendStatus(410);
+  return true;
+}
+
+function imageFilename(url) {
+  if (typeof url !== 'string' || !url.startsWith('images/')) return undefined;
+  const filename = url.slice('images/'.length);
+  return /^[\w.-]+$/.test(filename) && filename !== '.' && filename !== '..' ? filename : undefined;
+}
+
+function localImagePath(url) {
+  const saved = join(__dirname, url);
+  if (!saved.startsWith(IMAGES_DIR + sep)) return undefined;
+  if (existsSync(saved)) return saved;
+  const filename = imageFilename(url);
+  if (!filename) return undefined;
+  const draft = join(DRAFT_IMAGES_DIR, filename);
+  if (existsSync(draft)) return draft;
+}
+
+function removeFile(file) {
+  if (existsSync(file)) unlinkSync(file);
+}
+
+async function runModel(model, input, signal) {
+  signal?.throwIfAborted();
+  const output = await replicate.run(model, signal ? { input, signal, wait: { mode: 'poll' } } : { input });
+  signal?.throwIfAborted();
+  return output;
+}
+
+function saveStyleWithImages(styles, style) {
+  const filenames = new Set([style.image, style.preview_image, style.preview_image_removebg].map(imageFilename));
+  const copied = [];
+  try {
+    for (const filename of filenames) {
+      if (!filename) continue;
+      const source = join(DRAFT_IMAGES_DIR, filename);
+      const target = join(IMAGES_DIR, filename);
+      if (!existsSync(source) || existsSync(target)) continue;
+      copyFileSync(source, target);
+      copied.push([source, target]);
+    }
+    writeStyles(styles);
+  } catch (error) {
+    for (const [, target] of copied) removeFile(target);
+    throw error;
+  }
+  for (const [source] of copied) removeFile(source);
+  buildApi(styles);
 }
 
 function buildApi(styles) {
@@ -68,6 +143,22 @@ function buildApi(styles) {
 }
 
 // --- API Routes ---
+
+app.post('/api/style-drafts', (req, res) => {
+  const id = randomUUID();
+  styleDrafts.set(id, { controller: new AbortController(), files: new Set() });
+  res.status(201).json({ id });
+});
+
+app.delete('/api/style-drafts/:id', (req, res) => {
+  const draft = styleDrafts.get(req.params.id);
+  if (draft) {
+    draft.controller.abort();
+    for (const filename of draft.files) removeFile(join(DRAFT_IMAGES_DIR, filename));
+    styleDrafts.delete(req.params.id);
+  }
+  res.sendStatus(204);
+});
 
 // GET all styles
 app.get('/api/styles', (req, res) => {
@@ -118,8 +209,7 @@ app.post('/api/styles', (req, res) => {
   };
 
   styles.push(style);
-  writeStyles(styles);
-  buildApi(styles);
+  saveStyleWithImages(styles, style);
 
   res.status(201).json(style);
 });
@@ -155,8 +245,7 @@ app.put('/api/styles/:id', (req, res) => {
     ...(backgroundType !== undefined && { backgroundType }),
   };
 
-  writeStyles(styles);
-  buildApi(styles);
+  saveStyleWithImages(styles, styles[index]);
   deleteUnusedPreviews([previous.preview_image, previous.preview_image_removebg], styles);
 
   res.json(styles[index]);
@@ -202,31 +291,40 @@ app.post('/api/upload', upload.single('image'), (req, res) => {
   if (!req.file) return res.status(400).json({ error: 'Aucune image fournie' });
 
   try {
+    const draft = draftForRequest(req);
+    if (res.destroyed) return;
     const ext = extname(req.file.originalname).toLowerCase() || '.jpg';
-    const filename = req.file.originalname
+    const name = req.file.originalname
       .replace(/\s+/g, '-')
       .replace(/[^a-zA-Z0-9._-]/g, '')
       .toLowerCase() || `image-${Date.now()}${ext}`;
 
-    const destPath = join(IMAGES_DIR, filename);
+    const filename = draft ? `${randomUUID()}-${name}` : name;
+    const destPath = join(draft ? DRAFT_IMAGES_DIR : IMAGES_DIR, filename);
     copyFileSync(req.file.path, destPath);
-    unlinkSync(req.file.path);
+    draft?.files.add(filename);
 
     res.json({ url: `images/${filename}`, filename });
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    res.status(err.status || 500).json({ error: err.message });
+  } finally {
+    removeFile(req.file.path);
   }
 });
 
 app.post('/api/upscale-style-image', upload.single('image'), async (req, res) => {
   if (!req.file) return res.status(400).json({ error: 'Aucune image fournie' });
+  let signal;
   try {
+    signal = styleWorkSignal(res, draftForRequest(req));
+    signal.throwIfAborted();
     const target = Number(req.body.min_side);
     if (!Number.isInteger(target) || target < 1 || target > 2048) {
       return res.status(400).json({ error: 'La taille cible doit être comprise entre 1 et 2 048 px.' });
     }
     const original = readFileSync(req.file.path);
     const metadata = await sharp(original).metadata();
+    signal.throwIfAborted();
     const { width, height } = metadata.autoOrient ?? metadata;
     const longSide = Math.max(width, height);
     if (longSide >= target) return res.sendStatus(204);
@@ -236,15 +334,15 @@ app.post('/api/upscale-style-image', upload.single('image'), async (req, res) =>
 
     const rotated = metadata.orientation > 1;
     const buffer = rotated ? await sharp(original).autoOrient().png().toBuffer() : original;
-    const image = await preparePreviewImage(buffer, `image/${rotated ? 'png' : metadata.format}`, true);
+    const image = await preparePreviewImage(buffer, `image/${rotated ? 'png' : metadata.format}`, true, signal);
     const factor = target / longSide;
     const resolution = factor <= 8
       ? { upscale_mode: 'factor', factor }
       : { upscale_mode: 'target', target: Math.ceil(factor * factor * width * height / 1_000_000) };
-    const output = await replicate.run('prunaai/p-image-upscale', { input: {
+    const output = await runModel('prunaai/p-image-upscale', {
       image, ...resolution, output_format: 'png', enhance_realism: false, enhance_details: false
-    }});
-    const upscaled = sharp(await downloadGeneratedImage(output));
+    }, signal);
+    const upscaled = sharp(await downloadGeneratedImage(output, signal));
     const result = await upscaled.metadata();
     if (Math.max(result.width, result.height) <= longSide || Math.abs(result.width * height / (result.height * width) - 1) > 0.02) {
       throw new Error('Résolution ou proportions inattendues après agrandissement');
@@ -258,12 +356,14 @@ app.post('/api/upscale-style-image', upload.single('image'), async (req, res) =>
     const format = req.body.output_format === 'webp' ? 'webp' : 'png';
     const encoded = format === 'webp' ? resized.webp({ quality: 90, alphaQuality: 100, smartSubsample: true }) : resized.png();
     const { data, info } = await encoded.toBuffer({ resolveWithObject: true });
+    signal.throwIfAborted();
     res.set({ 'X-Image-Width': String(info.width), 'X-Image-Height': String(info.height) }).type(format).send(data);
   } catch (err) {
+    if (canceledStyleWork(res, signal)) return;
     console.warn('Style image upscale failed:', err.message);
-    res.status(502).json({ error: 'Impossible d’agrandir la référence avec P-Image Upscale.' });
+    res.status(err.status || 502).json({ error: 'Impossible d’agrandir la référence avec P-Image Upscale.' });
   } finally {
-    unlinkSync(req.file.path);
+    removeFile(req.file.path);
   }
 });
 
@@ -372,14 +472,12 @@ function parseModelJson(raw) {
 }
 
 // Helper: call Gemini with a prompt and image
-async function callGemini(analyzePrompt, dataUri) {
-  const output = await replicate.run('google/gemini-3.1-pro', {
-    input: {
-      prompt: analyzePrompt,
-      images: [dataUri],
-      temperature: 0.7,
-    }
-  });
+async function callGemini(analyzePrompt, dataUri, signal) {
+  const output = await runModel('google/gemini-3.1-pro', {
+    prompt: analyzePrompt,
+    images: [dataUri],
+    temperature: 0.7,
+  }, signal);
   let raw = Array.isArray(output) ? output.join('') : String(output);
   console.log('--- RAW MODEL OUTPUT ---');
   console.log(raw.slice(0, 500));
@@ -390,7 +488,10 @@ async function callGemini(analyzePrompt, dataUri) {
 // POST analyze image with Gemini 3 Pro via Replicate
 // Single model call returns all 4 prompt variants in one unified JSON response
 app.post('/api/analyze', upload.single('image'), async (req, res) => {
+  let signal;
   try {
+    signal = styleWorkSignal(res, draftForRequest(req));
+    signal.throwIfAborted();
     let dataUri;
 
     if (req.file) {
@@ -399,11 +500,10 @@ app.post('/api/analyze', upload.single('image'), async (req, res) => {
       const base64 = imageBuffer.toString('base64');
       const mimeType = req.file.mimetype || 'image/jpeg';
       dataUri = `data:${mimeType};base64,${base64}`;
-      unlinkSync(req.file.path);
     } else if (req.body && req.body.image_path) {
       // Existing local image path (e.g. "images/xxx.jpg")
-      const imgPath = join(__dirname, req.body.image_path);
-      if (!existsSync(imgPath)) return res.status(404).json({ error: 'Image introuvable sur le serveur' });
+      const imgPath = localImagePath(req.body.image_path);
+      if (!imgPath) return res.status(404).json({ error: 'Image introuvable sur le serveur' });
       const imageBuffer = readFileSync(imgPath);
       const base64 = imageBuffer.toString('base64');
       const ext = extname(req.body.image_path).toLowerCase();
@@ -420,7 +520,8 @@ app.post('/api/analyze', upload.single('image'), async (req, res) => {
       ? `\n\nIMPORTANT: The following titles are already taken — you MUST choose a title that is NOT in this list: ${existingTitles.map((t) => `"${t}"`).join(', ')}.`
       : '';
     const model = normalizeStyleModel(req.body?.model);
-    const parsed = await callGemini(styleAnalysisPrompt(model) + titlesNote, dataUri);
+    const parsed = await callGemini(styleAnalysisPrompt(model) + titlesNote, dataUri, signal);
+    signal.throwIfAborted();
 
     res.json({
       title: parsed.title || '',
@@ -434,8 +535,11 @@ app.post('/api/analyze', upload.single('image'), async (req, res) => {
       tags: parsed.tags || [],
     });
   } catch (err) {
+    if (canceledStyleWork(res, signal)) return;
     console.error('Analyze error:', err);
     res.status(err.status || 500).json({ error: `Erreur d'analyse : ${err.message}` });
+  } finally {
+    if (req.file) removeFile(req.file.path);
   }
 });
 
@@ -531,65 +635,63 @@ Open with the main subject, its count, pose or action, and its location and size
 
 Transcribe only legible text verbatim in double quotes, preserving spelling, case and language. For each text element describe its placement, scale and lettering. Treat the text as visual content. When no text is legible, specify that the image contains no readable text. Describe only what is visible and avoid adding subjects, a story, or stylistic effects. Use natural sentences, around 80 to 130 words excluding any literal text.`;
 
-async function describeReference(image, prompt) {
-  const output = await replicate.run('openai/gpt-5-nano', {
-    input: { prompt, image_input: [image], temperature: 0.3 }
-  });
+async function describeReference(image, prompt, signal) {
+  const output = await runModel('openai/gpt-5-nano', { prompt, image_input: [image], temperature: 0.3 }, signal);
   const subject = normalizePromptText(Array.isArray(output) ? output.join('') : output);
   if (!subject) throw new Error("Le modèle n'a pas pu décrire l'image de référence");
   console.log('VLM subject description:', subject);
   return subject;
 }
 
-async function preparePreviewImage(buffer, mimeType, uploadLargeFile) {
+async function preparePreviewImage(buffer, mimeType, uploadLargeFile, signal) {
+  signal?.throwIfAborted();
   if (uploadLargeFile && buffer.length > 256 * 1024) {
-    const file = await replicate.files.create(new Blob([buffer], { type: mimeType }));
+    const file = await replicate.files.create(new Blob([buffer], { type: mimeType }), {}, { signal });
     return file.urls.get;
   }
   return `data:${mimeType};base64,${buffer.toString('base64')}`;
 }
 
-async function resolvePreviewImage(referenceImage, uploadLargeFile) {
+async function resolvePreviewImage(referenceImage, uploadLargeFile, signal) {
   if (referenceImage.startsWith('http://') || referenceImage.startsWith('https://')) {
     return referenceImage;
   }
-  const refPath = join(__dirname, referenceImage);
-  if (!refPath.startsWith(IMAGES_DIR + sep) || !existsSync(refPath)) {
-    throw new Error('Image de référence introuvable');
-  }
+  const refPath = localImagePath(referenceImage);
+  if (!refPath) throw new Error('Image de référence introuvable');
   const ext = extname(referenceImage).toLowerCase();
   const mimeMap = { '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.png': 'image/png', '.gif': 'image/gif', '.webp': 'image/webp' };
-  return preparePreviewImage(readFileSync(refPath), mimeMap[ext] || 'image/jpeg', uploadLargeFile);
+  return preparePreviewImage(readFileSync(refPath), mimeMap[ext] || 'image/jpeg', uploadLargeFile, signal);
 }
 
-async function preparePreviewStyle(model, styleImage, previewSettings, uploadFile) {
+async function preparePreviewStyle(model, styleImage, previewSettings, uploadFile, signal) {
   const direct = model === IDEOGRAM_4_6_STYLE_MODEL;
   if ((!direct && model !== IDEOGRAM_STYLE_MODEL) || (!styleImage && !uploadFile)) return {};
   const image = uploadFile
-    ? await preparePreviewImage(readFileSync(uploadFile.path), uploadFile.mimetype, direct)
-    : await resolvePreviewImage(styleImage, direct);
-  return direct ? { styleImage: image } : { styleAnalysis: await analyzePImageStyle(image, previewSettings) };
+    ? await preparePreviewImage(readFileSync(uploadFile.path), uploadFile.mimetype, direct, signal)
+    : await resolvePreviewImage(styleImage, direct, signal);
+  return direct ? { styleImage: image } : { styleAnalysis: await analyzePImageStyle(image, previewSettings, signal) };
 }
 
-async function preparePreviewReference(model, mode, referenceImage) {
+async function preparePreviewReference(model, mode, referenceImage, signal) {
   const referenceMode = previewMode(model, mode, referenceImage);
   if (!referenceImage || (referenceMode !== 'direct' && referenceMode !== 'vlm')) return {};
 
   const isIdeogram46 = model === IDEOGRAM_4_6_STYLE_MODEL;
-  const image = await resolvePreviewImage(referenceImage, isIdeogram46);
+  const image = await resolvePreviewImage(referenceImage, isIdeogram46, signal);
   if (isIdeogram46) return { image, subject: 'the scene in the source image' };
 
   if (referenceMode === 'direct') {
     try {
-      return { image, subject: await describeReference(image, Z_IMAGE_TURBO_SUBJECT_DESCRIPTION_PROMPT) };
+      return { image, subject: await describeReference(image, Z_IMAGE_TURBO_SUBJECT_DESCRIPTION_PROMPT, signal) };
     } catch (err) {
+      signal?.throwIfAborted();
       console.warn('Preview subject description failed:', err.message);
       return { image, subject: 'the scene in the input image, with its original subjects, framing and composition' };
     }
   }
 
   const prompt = model === IDEOGRAM_STYLE_MODEL ? IDEOGRAM_SCENE_DESCRIPTION_PROMPT : Z_IMAGE_TURBO_SCENE_DESCRIPTION_PROMPT;
-  return { subject: await describeReference(image, prompt) };
+  return { subject: await describeReference(image, prompt, signal) };
 }
 
 const P_IMAGE_VISUAL_STYLE_PROMPT = `Extract the visual style of this single image for applying it to an unrelated scene. Your answer will begin a text-to-image prompt for Pruna P-Image Ideogram. Describe the visual treatment independently of the depicted content.
@@ -600,9 +702,9 @@ Write a "look" of 40 to 65 words in English. Start with the distinctive medium a
 
 Write a short "cutout" that describes the same treatment on the main subjects. Let the individual preview set the backdrop. Return only JSON with "look" and "cutout". Keep both fields wholly reusable for new scenes.`;
 
-async function analyzePImageStyle(image, previewSettings) {
+async function analyzePImageStyle(image, previewSettings, signal) {
   const prompt = `${P_IMAGE_VISUAL_STYLE_PROMPT}\n\nRecolor the visual treatment before describing it. ${previewPaletteInstruction(previewSettings)} Use ordinary color names that match these values in "look" and "cutout". Keep the medium, lighting, textures and placement of the marks from the reference.`;
-  const { look, cutout } = await callGemini(prompt, image);
+  const { look, cutout } = await callGemini(prompt, image, signal);
   if (typeof look !== 'string' || !look.trim() || typeof cutout !== 'string' || !cutout.trim()) {
     throw new Error("Le modèle d'analyse n'a pas décrit le rendu du style.");
   }
@@ -711,14 +813,14 @@ function formatPreviewPrompt(rawPrompt, reference, previewSettings, model, cutou
   return prompt;
 }
 
-async function downloadGeneratedImage(output) {
+async function downloadGeneratedImage(output, signal) {
   const imageUrl = Array.isArray(output) ? String(output[0]) : String(output);
-  const response = await fetch(imageUrl);
+  const response = await fetch(imageUrl, { signal });
   if (!response.ok) throw new Error('Impossible de télécharger l\'image générée');
   return Buffer.from(await response.arrayBuffer());
 }
 
-async function generatePreviewImage(prompt, reference, previewSettings, model) {
+async function generatePreviewImage(prompt, reference, previewSettings, model, directory, signal) {
   const resolvedPrompt = trimPromptAtBoundary(model === DEFAULT_STYLE_MODEL ? normalizePromptText(prompt) : prompt.trim());
 
   console.log('--- PREVIEW PROMPT ---');
@@ -726,17 +828,18 @@ async function generatePreviewImage(prompt, reference, previewSettings, model) {
   console.log('--- END PREVIEW PROMPT ---');
 
   const request = buildPreviewRequest(model, resolvedPrompt, previewSettings, reference.image, reference.styleImage);
-  const output = await replicate.run(request.model, { input: request.input });
+  const output = await runModel(request.model, request.input, signal);
 
-  const buffer = await downloadGeneratedImage(output);
+  const buffer = await downloadGeneratedImage(output, signal);
+  signal?.throwIfAborted();
   const extension = model === IDEOGRAM_4_6_STYLE_MODEL ? 'png' : 'webp';
   const filename = `preview-${Date.now()}-${Math.random().toString(36).slice(2, 6)}.${extension}`;
-  const destPath = join(IMAGES_DIR, filename);
+  const destPath = join(directory, filename);
   writeFileSync(destPath, buffer);
   return `images/${filename}`;
 }
 
-async function generateStylePreviews(style, reference, previewSettings, model) {
+async function generateStylePreviews(style, reference, previewSettings, model, { directory = IMAGES_DIR, signal } = {}) {
   const templates = [style.prompt, style.prompt_removebg].filter(Boolean);
   const { styleAnalysis } = reference;
   const settings = styleAnalysis ? { ...previewSettings, promptUpsampling: false } : previewSettings;
@@ -753,18 +856,24 @@ async function generateStylePreviews(style, reference, previewSettings, model) {
       : '';
     return [[rendering, backdrop].filter(Boolean).join(' '), palette, prompt].filter(Boolean).join('\n\n');
   });
-  const results = await Promise.allSettled(prompts.map(prompt => generatePreviewImage(prompt, reference, settings, model)));
+  const results = await Promise.allSettled(prompts.map(prompt => generatePreviewImage(prompt, reference, settings, model, directory, signal)));
   const urls = results.filter(result => result.status === 'fulfilled').map(result => result.value);
   const failed = results.find(result => result.status === 'rejected');
-  if (failed) {
-    deleteUnusedPreviews(urls);
+  if (failed || signal?.aborted) {
+    deleteUnusedPreviews(urls, [], directory);
+    signal?.throwIfAborted();
     throw failed.reason;
   }
   return urls;
 }
 
 app.post('/api/generate-preview', upload.single('style_image'), async (req, res) => {
+  let signal;
+  let urls = [];
   try {
+    const draft = draftForRequest(req);
+    signal = styleWorkSignal(res, draft);
+    signal.throwIfAborted();
     const body = req.file ? JSON.parse(req.body.preview) : req.body;
     const { prompt, reference_image, mode, style_id } = body;
     const savedStyle = style_id ? readStyles().find(style => style.id === style_id) : null;
@@ -774,34 +883,25 @@ app.post('/api/generate-preview', upload.single('style_image'), async (req, res)
     const previewSettings = getPreviewSettings(body.preview_settings);
     const styleImagePath = body.style_image ?? savedStyle?.image;
     const [scene, visualStyle] = await Promise.all([
-      preparePreviewReference(model, mode, reference_image),
-      preparePreviewStyle(model, styleImagePath, previewSettings, req.file)
+      preparePreviewReference(model, mode, reference_image, signal),
+      preparePreviewStyle(model, styleImagePath, previewSettings, req.file, signal)
     ]);
     const reference = { ...scene, ...visualStyle };
-    const [previewUrl, previewRemovebgUrl] = await generateStylePreviews(body, reference, previewSettings, model);
+    urls = await generateStylePreviews(body, reference, previewSettings, model, { directory: DRAFT_IMAGES_DIR, signal });
+    signal.throwIfAborted();
+    for (const url of urls) draft?.files.add(imageFilename(url));
 
-    // Auto-save on the style if style_id is provided
-    if (style_id) {
-      const styles = readStyles();
-      const style = styles.find((s) => s.id === style_id);
-      if (style) {
-        const previous = [style.preview_image, style.preview_image_removebg];
-        style.preview_image = previewUrl;
-        if (previewRemovebgUrl) style.preview_image_removebg = previewRemovebgUrl;
-        writeStyles(styles);
-        buildApi(styles);
-        deleteUnusedPreviews(previous, styles);
-      }
-    }
-
+    const [previewUrl, previewRemovebgUrl] = urls;
     const result = { url: previewUrl };
     if (previewRemovebgUrl) result.url_removebg = previewRemovebgUrl;
     res.json(result);
   } catch (err) {
+    deleteUnusedPreviews(urls, [], DRAFT_IMAGES_DIR);
+    if (canceledStyleWork(res, signal)) return;
     console.error('Generate preview error:', err);
     res.status(err.status || 500).json({ error: `Erreur de génération : ${err.message}` });
   } finally {
-    if (req.file && existsSync(req.file.path)) unlinkSync(req.file.path);
+    if (req.file) removeFile(req.file.path);
   }
 });
 
@@ -879,17 +979,16 @@ function isPreviewImage(filename) {
   return /^preview-\d+-[a-z0-9]{0,4}\.(webp|png)$/.test(filename);
 }
 
-function deleteUnusedPreviews(urls, styles = []) {
+function deleteUnusedPreviews(urls, styles = [], directory = IMAGES_DIR) {
   const referencedNames = new Set(styles
     .flatMap(style => [style.image, style.preview_image, style.preview_image_removebg])
     .filter(url => typeof url === 'string')
     .map(url => url.split(/[?#]/, 1)[0].split('/').pop()));
   let deleted = 0;
   for (const url of urls) {
-    if (typeof url !== 'string' || !url.startsWith('images/')) continue;
-    const filename = url.slice('images/'.length);
-    if (!isPreviewImage(filename) || referencedNames.has(filename)) continue;
-    const file = join(IMAGES_DIR, filename);
+    const filename = imageFilename(url);
+    if (!filename || !isPreviewImage(filename) || referencedNames.has(filename)) continue;
+    const file = join(directory, filename);
     if (!existsSync(file)) continue;
     unlinkSync(file);
     deleted++;
@@ -900,18 +999,20 @@ function deleteUnusedPreviews(urls, styles = []) {
 app.delete('/api/previews', (req, res) => {
   const urls = req.body?.urls;
   if (!Array.isArray(urls)) return res.status(400).json({ error: 'Fournissez les chemins des aperçus à supprimer.' });
-  res.json({ deleted: deleteUnusedPreviews(urls, readStyles()) });
+  const styles = readStyles();
+  const deleted = deleteUnusedPreviews(urls, styles) + deleteUnusedPreviews(urls, styles, DRAFT_IMAGES_DIR);
+  res.json({ deleted });
 });
 
 // GET list all preview images
 app.get('/api/previews', (req, res) => {
   try {
-    const files = readdirSync(IMAGES_DIR)
+    const files = [...new Set([...readdirSync(IMAGES_DIR), ...readdirSync(DRAFT_IMAGES_DIR)])]
       .filter(isPreviewImage)
       .map(f => ({
         filename: f,
         url: `images/${f}`,
-        createdAt: statSync(join(IMAGES_DIR, f)).mtime.toISOString()
+        createdAt: statSync(localImagePath(`images/${f}`)).mtime.toISOString()
       }))
       .sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt));
     res.json(files);

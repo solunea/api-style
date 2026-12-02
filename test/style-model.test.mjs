@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import {randomUUID} from 'node:crypto';
 import {readFileSync} from 'node:fs';
 import * as path from 'node:path';
 import {fileURLToPath} from 'node:url';
@@ -8,6 +9,7 @@ import sharp from 'sharp';
 import {DEFAULT_STYLE_MODEL, IDEOGRAM_STYLE_MODEL as pImage, IDEOGRAM_4_6_STYLE_MODEL as ideogram46, normalizeStyleModel, previewMode, buildPreviewRequest} from '../style-model.js';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
+const draftFile = url => path.join(root, 'uploads', 'draft-images', path.basename(url));
 const reference = 'images/reference.png';
 const scene = 'A forest beside a lake. The sign reads "R&D $& {{primary_color}}".';
 const subjectDetails = 'One black cat with pointed ears, large white eyes and thin whiskers.';
@@ -18,17 +20,24 @@ const pImageStyle = {
 };
 
 // Exercise the real routes and export builder against in-memory storage and Replicate.
-function server(styles = [], { failSubjectDescription = false, failPreviewPrompt, generatedImage = new ArrayBuffer(8) } = {}) {
+function server(styles = [], { failSubjectDescription = false, failPreviewPrompt, pauseModel, onPause, generatedImage = new ArrayBuffer(8) } = {}) {
   const files = new Map([
     [path.join(root, 'data', 'styles.json'), JSON.stringify(styles)],
     [path.join(root, reference), Buffer.from('image')]
   ]);
-  const routes = new Map(), calls = [], uploads = [];
+  const routes = new Map(), calls = [], uploads = [], canceled = [];
   const app = {use() {}, listen() {}};
   for (const method of ['get', 'post', 'put', 'delete']) app[method] = (route, ...handlers) => routes.set(`${method} ${route}`, handlers.at(-1));
   const express = Object.assign(() => app, {json() {}, static() {}});
-  const replicate = {run: async (model, {input}) => {
+  const replicate = {run: async (model, {input, signal, wait}) => {
     calls.push({model, input});
+    if (pauseModel?.(model, input)) {
+      assert.equal(wait.mode, 'poll');
+      return new Promise(resolve => {
+        signal.addEventListener('abort', () => {canceled.push(model); resolve(null);}, {once: true});
+        onPause();
+      });
+    }
     if (model === 'google/gemini-3.1-pro') {
       return JSON.stringify(input.prompt.startsWith('Extract the visual style of this single image') ? pImageStyle : {prompt: '{{subject}}'});
     }
@@ -54,17 +63,19 @@ function server(styles = [], { failSubjectDescription = false, failPreviewPrompt
     express, cors() {}, multer: () => ({single: () => () => {}}), Replicate: function () {return replicate;},
     readFileSync: file => files.get(file), writeFileSync: (file, data) => files.set(file, data),
     existsSync: file => files.has(file), mkdirSync() {}, unlinkSync: file => files.delete(file),
+    copyFileSync: (source, target) => files.set(target, files.get(source)),
     readdirSync: folder => [...files.keys()].filter(file => path.dirname(file) === folder).map(file => path.basename(file)),
     statSync: () => ({mtime: new Date(0)}),
     promisify: () => () => {}, execCb() {},
-    process: {env: {}}, console: {log() {}, error() {}, warn() {}}, Buffer, Blob,
+    process: {env: {}}, console: {log() {}, error() {}, warn() {}}, Buffer, Blob, AbortController, AbortSignal, randomUUID,
     fetch: async () => ({ok: true, arrayBuffer: async () => generatedImage})
   });
   return {
-    files, calls, uploads,
-    async request(method, route, body = {}, id, file) {
+    files, calls, uploads, canceled,
+    async request(method, route, body = {}, id, file, draftId) {
       const result = {status: 200};
       const response = {
+        once() {},
         status(code) {result.status = code; return this;},
         sendStatus(code) {result.status = code;},
         set(headers) {result.headers = headers; return this;},
@@ -72,7 +83,7 @@ function server(styles = [], { failSubjectDescription = false, failPreviewPrompt
         send(data) {result.body = data;},
         json(data) {result.body = JSON.parse(JSON.stringify(data));}
       };
-      try {await routes.get(`${method} ${route}`)({body, params: {id}, file}, response);}
+      try {await routes.get(`${method} ${route}`)({body, params: {id}, file, get: () => draftId}, response);}
       catch (error) {result.status = error.status || 500; result.body = {error: error.message};}
       return result;
     }
@@ -361,9 +372,16 @@ test('Ideogram 4.6 sends the reference to both previews without a scene descript
   api.files.set(path.join(root, 'images', 'preview-source.png'), Buffer.from('source'));
   const previews = await api.request('get', '/api/previews');
   assert.deepEqual(previews.body.map(preview => preview.url).sort(), paths);
+  assert.ok(paths.every(url => api.files.has(draftFile(url)) && !api.files.has(path.join(root, url))));
   const saved = await api.request('get', '/api/styles/:id', {}, 'style');
-  assert.equal(saved.body.preview_image, result.body.url);
-  assert.equal(saved.body.preview_image_removebg, result.body.url_removebg);
+  assert.equal(saved.body.preview_image, undefined);
+  assert.equal(saved.body.preview_image_removebg, undefined);
+
+  const updated = await api.request('put', '/api/styles/:id', {preview_image: result.body.url, preview_image_removebg: result.body.url_removebg}, 'style');
+  assert.equal(updated.status, 200);
+  assert.equal(updated.body.preview_image, result.body.url);
+  assert.equal(updated.body.preview_image_removebg, result.body.url_removebg);
+  assert.ok(paths.every(url => !api.files.has(draftFile(url)) && api.files.has(path.join(root, url))));
 });
 
 test('discarding draft previews keeps saved images and unrelated files', async () => {
@@ -382,11 +400,12 @@ test('discarding draft previews keeps saved images and unrelated files', async (
   });
   assert.equal(generated.status, 200);
   const draftUrls = [generated.body.url, generated.body.url_removebg];
+  assert.ok(draftUrls.every(url => api.files.has(draftFile(url))));
   const discard = await api.request('delete', '/api/previews', {
     urls: [...draftUrls, savedPreview, savedCutout, styleImage, reference, 'images/../data/styles.json'],
   });
   assert.deepEqual(discard.body, {deleted: 2});
-  assert.ok(draftUrls.every(url => !api.files.has(path.join(root, url))));
+  assert.ok(draftUrls.every(url => !api.files.has(draftFile(url))));
   assert.ok([savedPreview, savedCutout, styleImage, unrelatedPreview, reference, 'data/styles.json']
     .every(url => api.files.has(path.join(root, url))));
   assert.deepEqual((await api.request('delete', '/api/previews', {urls: draftUrls})).body, {deleted: 0});
@@ -400,6 +419,52 @@ test('a failed preview pair removes any generated file from that request', async
   assert.equal(result.status, 500);
   assert.match(result.body.error, /Preview unavailable/);
   assert.deepEqual((await api.request('get', '/api/previews')).body, []);
+});
+
+test('closing a style draft cancels its predictions and removes its staged files', async () => {
+  const savedPreview = 'images/preview-101-a.png';
+  const upscaler = 'prunaai/p-image-upscale';
+  const analyzer = 'google/gemini-3.1-pro';
+  let started = 0;
+  let allStarted;
+  const waiting = new Promise(resolve => { allStarted = resolve; });
+  const api = server([{id: 'style', model: ideogram46, preview_image: savedPreview}], {
+    pauseModel: (model, input) => [upscaler, analyzer].includes(model) || input.prompt.includes('Pending preview'),
+    onPause: () => { if (++started === 4) allStarted(); },
+  });
+  api.files.set(path.join(root, savedPreview), Buffer.from('keep'));
+  const opened = await api.request('post', '/api/style-drafts');
+  const id = opened.body.id;
+  const request = (route, body, file) => api.request('post', route, body, undefined, file, id);
+  const completed = await request('/api/generate-preview', {style_id: 'style', prompt: 'Finished preview'});
+  assert.equal(completed.status, 200);
+  assert.ok(api.files.has(draftFile(completed.body.url)));
+
+  const source = path.join(root, 'uploads', 'new-reference');
+  const image = await sharp({create: {width: 80, height: 100, channels: 3, background: '#8ab'}}).png().toBuffer();
+  api.files.set(source, image);
+  const uploaded = await request('/api/upload', {}, {path: source, originalname: 'new-reference.png'});
+  assert.equal(uploaded.status, 200);
+  assert.ok(api.files.has(draftFile(uploaded.body.url)));
+
+  const upscaleSource = path.join(root, 'uploads', 'upscale-reference');
+  api.files.set(upscaleSource, image);
+  const pending = Promise.all([
+    request('/api/generate-preview', {style_id: 'style', prompt: 'Pending preview', prompt_removebg: 'Pending preview cutout'}),
+    request('/api/analyze', {image_path: reference}),
+    request('/api/upscale-style-image', {min_side: '1536'}, {path: upscaleSource, mimetype: 'image/png'}),
+  ]);
+  await Promise.race([waiting, pending.then(() => assert.fail('The draft did not start its predictions'))]);
+
+  assert.equal((await api.request('delete', '/api/style-drafts/:id', {}, id)).status, 204);
+  assert.deepEqual((await pending).map(result => result.status), [410, 410, 410]);
+  assert.deepEqual(api.canceled.sort(), [ideogram46, ideogram46, upscaler, analyzer].sort());
+  assert.ok(!api.files.has(draftFile(completed.body.url)));
+  assert.ok(!api.files.has(draftFile(uploaded.body.url)));
+  assert.ok(!api.files.has(upscaleSource));
+  assert.ok(api.files.has(path.join(root, savedPreview)));
+  assert.equal((await api.request('get', '/api/styles/:id', {}, 'style')).body.preview_image, savedPreview);
+  assert.equal((await request('/api/generate-preview', {style_id: 'style', prompt: 'Too late'})).status, 410);
 });
 
 test('Ideogram 4.6 uploads a large local reference once for a batch and reuses it for each variant', async () => {

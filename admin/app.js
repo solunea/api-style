@@ -13,7 +13,7 @@ let deleteTargetId = null;
 let generatedPrompts = { standard: '', removebg: '' };
 let generatedBgPrompts = { standard: '', removebg: '' };
 let currentPromptMode = 'standard';
-let formPreviews = null;
+let activeStyleForm = null;
 
 // --- Init ---
 document.addEventListener('DOMContentLoaded', () => {
@@ -135,10 +135,11 @@ async function deleteStyle(id) {
   return res.json();
 }
 
-async function uploadImage(file) {
+async function uploadImage(file, form) {
   const formData = new FormData();
   formData.append('image', file);
-  const res = await fetch(`${API}/api/upload`, { method: 'POST', body: formData });
+  const request = { method: 'POST', body: formData };
+  const res = form ? await fetchForStyle(form, '/api/upload', request) : await fetch(`${API}/api/upload`, request);
   if (!res.ok) {
     const err = await res.json();
     throw new Error(err.error);
@@ -349,6 +350,7 @@ function handleSearch(e) {
 // --- Modal ---
 
 function openModal(editId) {
+  if (activeStyleForm) return;
   const overlay = document.getElementById('modal-overlay');
   const titleEl = document.getElementById('modal-title');
   const submitBtn = document.getElementById('form-submit-btn');
@@ -403,17 +405,23 @@ function openModal(editId) {
     submitBtn.textContent = 'Créer le style';
   }
 
-  formPreviews = new Set();
+  activeStyleForm = { controller: new AbortController(), draft: null, committing: false };
   overlay.classList.add('open');
 }
 
 function closeModal(e) {
   if (e && e.target !== e.currentTarget) return;
-  if (!formPreviews || document.getElementById('form-submit-btn').disabled) return;
-  const previews = [...formPreviews];
-  formPreviews = null;
+  const form = activeStyleForm;
+  if (!form || form.committing) return;
+  activeStyleForm = null;
+  form.controller.abort();
   document.getElementById('modal-overlay').classList.remove('open');
-  discardPreviews(previews);
+  document.getElementById('style-form').reset();
+  document.getElementById('form-submit-btn').disabled = false;
+  resetUploadPreview();
+  resetPreviewSection();
+  resetGeneratedPrompts();
+  discardStyleDraft(form);
 }
 
 function switchDescLang(lang) {
@@ -476,7 +484,9 @@ function resetStyleImagePreparation() {
   if (selectedFile) renderUploadPreview(selectedFile);
 }
 
-async function prepareStyleFile(file) {
+async function prepareStyleFile(file, form) {
+  const signal = form.controller.signal;
+  signal.throwIfAborted();
   const target = Number(document.getElementById('form-style-min-side').value);
   if (!file || !target || document.getElementById('form-editing-id').value) return file;
 
@@ -490,7 +500,7 @@ async function prepareStyleFile(file) {
         formData.append('image', file);
         formData.append('min_side', String(target));
         formData.append('output_format', 'webp');
-        const res = await fetch(`${API}/api/upscale-style-image`, { method: 'POST', body: formData });
+        const res = await fetchForStyle(form, '/api/upscale-style-image', { method: 'POST', body: formData });
         if (res.status === 204) {
           if (styleImagePreparation === preparation) showUploadStatus();
           return file;
@@ -509,6 +519,7 @@ async function prepareStyleFile(file) {
         }
         return upscaled;
       } catch {
+        signal.throwIfAborted();
         if (styleImagePreparation === preparation) {
           const message = 'Agrandissement indisponible. L’image originale sera utilisée.';
           showUploadStatus('error', message);
@@ -521,6 +532,7 @@ async function prepareStyleFile(file) {
 
   const preparation = styleImagePreparation;
   const result = await preparation.result;
+  signal.throwIfAborted();
   if (preparation !== styleImagePreparation || file !== getUploadedStyleFile()) {
     throw new Error('L’image de style ou la taille cible a changé. Relancez l’opération.');
   }
@@ -539,12 +551,20 @@ function resetUploadPreview() {
   selectedFile = null;
   resetStyleImagePreparation();
   document.getElementById('upload-preview').innerHTML = '<span class="upload-icon">📁</span><span>Cliquer ou glisser une image</span>';
-  document.getElementById('analyze-btn').style.display = 'none';
-  document.getElementById('analyze-url-btn').style.display = 'none';
+  for (const id of ['analyze-btn', 'analyze-url-btn']) {
+    const btn = document.getElementById(id);
+    btn.style.display = 'none';
+    btn.disabled = false;
+    btn.textContent = '🤖 Auto-remplir avec IA';
+  }
+  document.getElementById('form-model').disabled = false;
 }
 
 async function handleSubmit(e) {
   e.preventDefault();
+  const form = activeStyleForm;
+  if (!form) return;
+  const signal = form.controller.signal;
 
   const editingId = document.getElementById('form-editing-id').value;
   const title = document.getElementById('form-title').value.trim();
@@ -576,9 +596,10 @@ async function handleSubmit(e) {
     // Upload file if selected
     const file = getUploadedStyleFile();
     if (file) {
-      const prepared = await prepareStyleFile(file);
+      const prepared = await prepareStyleFile(file, form);
       showUploadStatus('uploading', '⏳ Upload en cours...');
-      const result = await uploadImage(prepared);
+      const result = await uploadImage(prepared, form);
+      signal.throwIfAborted();
       image = result.url;
       showUploadStatus('success', `✔ ${result.filename}`);
     }
@@ -593,6 +614,7 @@ async function handleSubmit(e) {
     const model = document.getElementById('form-model').value;
     const data = { model, title, description, description_en, description_fr, prompt, prompt_removebg, background_prompt, background_prompt_removebg, image, preview_image, preview_image_removebg, tags, variables: variables.length > 0 ? variables : undefined, backgroundType, video };
 
+    form.committing = true;
     if (editingId) {
       await updateStyle(editingId, data);
       showToast(`Style "${title}" mis à jour`, 'success');
@@ -603,6 +625,7 @@ async function handleSubmit(e) {
 
     saved = true;
   } catch (err) {
+    if (signal.aborted) return;
     showToast(err.message, 'error');
 
     const statusEl = document.getElementById('upload-status');
@@ -611,8 +634,11 @@ async function handleSubmit(e) {
       statusEl.textContent = `✖ ${err.message}`;
     }
   } finally {
-    submitBtn.disabled = false;
-    submitBtn.textContent = editingId ? 'Enregistrer' : 'Créer le style';
+    form.committing = false;
+    if (!signal.aborted) {
+      submitBtn.disabled = false;
+      submitBtn.textContent = editingId ? 'Enregistrer' : 'Créer le style';
+    }
   }
   if (saved) {
     closeModal();
@@ -623,6 +649,9 @@ async function handleSubmit(e) {
 // --- AI Analyze ---
 
 async function analyzeImage() {
+  const form = activeStyleForm;
+  if (!form) return;
+  const signal = form.controller.signal;
   const imageUrl = document.getElementById('form-image-url').value.trim();
   const file = getUploadedStyleFile();
   const useExisting = !file && imageUrl.startsWith('images/');
@@ -643,9 +672,9 @@ async function analyzeImage() {
     if (useExisting) {
       formData.append('image_path', imageUrl);
     } else {
-      formData.append('image', await prepareStyleFile(file));
+      formData.append('image', await prepareStyleFile(file, form));
     }
-    const res = await fetch(`${API}/api/analyze`, { method: 'POST', body: formData });
+    const res = await fetchForStyle(form, '/api/analyze', { method: 'POST', body: formData });
 
     if (!res.ok) {
       const err = await res.json();
@@ -653,6 +682,7 @@ async function analyzeImage() {
     }
 
     const data = await res.json();
+    signal.throwIfAborted();
 
     const titleField = document.getElementById('form-title');
     if (data.title && !titleField.value.trim()) titleField.value = data.title;
@@ -676,10 +706,12 @@ async function analyzeImage() {
     showToast('Champs remplis automatiquement par l\'IA', 'success');
     showPreviewSection();
   } catch (err) {
-    showToast(err.message, 'error');
+    if (!signal.aborted) showToast(err.message, 'error');
   } finally {
-    btn.disabled = urlBtn.disabled = modelField.disabled = false;
-    activeBtn.innerHTML = '🤖 Auto-remplir avec IA';
+    if (!signal.aborted) {
+      btn.disabled = urlBtn.disabled = modelField.disabled = false;
+      activeBtn.textContent = '🤖 Auto-remplir avec IA';
+    }
   }
 }
 
@@ -737,25 +769,41 @@ async function handleRefFileSelect(e) {
   }
 }
 
-async function discardPreviews(urls) {
-  if (urls.length === 0) return;
+async function fetchForStyle(form, route, request) {
+  const signal = form.controller.signal;
+  signal.throwIfAborted();
+  form.draft ??= fetch(`${API}/api/style-drafts`, { method: 'POST' }).then(async response => {
+    if (!response.ok) throw new Error('Impossible d’ouvrir le brouillon. Relancez le serveur API Style.');
+    return (await response.json()).id;
+  }).catch(error => {
+    form.draft = null;
+    throw error;
+  });
+  const id = await form.draft;
+  signal.throwIfAborted();
+  return fetch(`${API}${route}`, {
+    ...request,
+    headers: { ...request.headers, 'X-Style-Draft': id },
+    signal,
+  });
+}
+
+async function discardStyleDraft(form) {
+  const id = await form.draft?.catch(() => null);
+  if (!id) return;
   try {
-    const res = await fetch(`${API}/api/previews`, {
-      method: 'DELETE',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ urls }),
-      keepalive: true,
-    });
+    const res = await fetch(`${API}/api/style-drafts/${id}`, { method: 'DELETE', keepalive: true });
     if (res.ok) return;
   } catch (error) {
-    console.error('Preview cleanup failed:', error);
+    console.error('Style draft cleanup failed:', error);
   }
-  showToast('Impossible de supprimer les aperçus temporaires.', 'error');
+  showToast('Impossible de nettoyer le brouillon du style.', 'error');
 }
 
 async function generatePreview() {
-  const previews = formPreviews;
-  if (!previews) return;
+  const form = activeStyleForm;
+  if (!form) return;
+  const signal = form.controller.signal;
   const prompt = generatedPrompts.standard.trim();
   const promptRemovebg = generatedPrompts.removebg.trim();
   if (!prompt) return showToast('Remplissez d\'abord le prompt', 'error');
@@ -782,15 +830,13 @@ async function generatePreview() {
     if (body.model === 'ideogram-ai/ideogram-4-6' || body.model === 'prunaai/p-image-ideogram') {
       const file = getUploadedStyleFile();
       if (file) {
-        styleImage = await prepareStyleFile(file);
+        styleImage = await prepareStyleFile(file, form);
       } else if (document.getElementById('tab-upload').style.display === 'none') {
         styleImage = document.getElementById('form-image-url').value.trim();
       } else {
         styleImage = allStyles.find(style => style.id === styleId)?.image;
       }
     }
-    if (previews !== formPreviews) return;
-
     let request = { method: 'POST', headers: { 'Content-Type': 'application/json' } };
     if (styleImage instanceof File) {
       const formData = new FormData();
@@ -801,7 +847,7 @@ async function generatePreview() {
       if (typeof styleImage === 'string') body.style_image = styleImage;
       request.body = JSON.stringify(body);
     }
-    const res = await fetch(`${API}/api/generate-preview`, request);
+    const res = await fetchForStyle(form, '/api/generate-preview', request);
 
     if (!res.ok) {
       const err = await res.json();
@@ -809,12 +855,7 @@ async function generatePreview() {
     }
 
     const data = await res.json();
-    const urls = [data.url, data.url_removebg].filter(Boolean);
-    if (previews !== formPreviews) {
-      await discardPreviews(urls);
-      return;
-    }
-    for (const url of urls) previews.add(url);
+    signal.throwIfAborted();
 
     document.getElementById('preview-image').src = data.url;
     document.getElementById('form-preview-image').value = data.url;
@@ -828,9 +869,9 @@ async function generatePreview() {
     container.style.display = '';
     showToast('Aperçus générés', 'success');
   } catch (err) {
-    if (previews === formPreviews) showToast(err.message, 'error');
+    if (!signal.aborted) showToast(err.message, 'error');
   } finally {
-    if (previews === formPreviews) {
+    if (!signal.aborted) {
       btn.disabled = false;
       btn.textContent = '🖼️ Générer un aperçu';
       loading.style.display = 'none';

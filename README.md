@@ -71,7 +71,7 @@ Ouvre http://localhost:3003 — permet de :
 
 Le sélecteur **Modèle de génération** définit le modèle du style pour ses images et ses décors. Les aperçus avec et sans fond utilisent ce choix. La génération en lot respecte le modèle de chaque style.
 
-Dans le formulaire, les aperçus générés sont temporaires jusqu’à l’enregistrement du style. **Annuler** supprime les fichiers générés pendant l’édition. Les fichiers utilisés par un style enregistré sont conservés.
+Dans le formulaire, les aperçus et les images importées restent dans `uploads/` jusqu’à l’enregistrement du style. **Annuler** interrompt l’agrandissement, l’analyse et la génération en cours, puis supprime les fichiers du brouillon. Les aperçus déjà enregistrés restent disponibles.
 
 - **Ideogram 4.6** reçoit la scène de test choisie en haut de la page, l’image de style du formulaire et le prompt. Il conserve les proportions de la scène et reprend les effets visuels de l’image de style. Une image de style seule peut guider la génération du sujet d’exemple. La qualité d’aperçu est réglée sur `very_low`.
 - **P-Image Ideogram** analyse séparément la scène et l’image de style. Le rendu et la palette passent en tête du prompt, avant les détails de la scène. Les variantes avec et sans fond partagent cette analyse. Avec une image de style, la réécriture automatique du prompt est désactivée pour conserver ces instructions. Le modèle garde le réglage `very low`.
@@ -81,7 +81,7 @@ Ideogram 4.6 et P-Image Ideogram utilisent les couleurs **Principale**, **Second
 
 Pour un nouveau style, le sélecteur **Côté long minimal de l’image de style** fixe la taille de l’image importée. Par défaut, P-Image Upscale agrandit les fichiers JPG, PNG ou WebP fixes sous **1 536 px** en conservant leurs proportions. La référence agrandie est encodée en WebP (qualité 90) avec sa transparence. L’analyse, l’aperçu et l’enregistrement partagent une seule préparation par image et par taille. **Taille originale** conserve le fichier importé.
 
-Les routes de création/modification acceptent le champ `model`. Une création sans ce champ utilise Z-Image Turbo ; une modification sans ce champ conserve le choix existant. Une valeur non prise en charge renvoie une erreur 400. La route `/api/generate-preview` accepte aussi `model` pour tester un choix avant sauvegarde ; à défaut, elle utilise le modèle du `style_id`, puis Z-Image Turbo. Les exports liste et détail incluent ce champ.
+Les routes de création/modification acceptent le champ `model`. Une création sans ce champ utilise Z-Image Turbo et une modification sans ce champ conserve le choix existant. Une valeur non prise en charge renvoie une erreur 400. La route `/api/generate-preview` accepte un modèle explicite ou utilise celui de `style_id`, puis Z-Image Turbo. Elle produit des aperçus temporaires. Les exports liste et détail incluent le champ `model`.
 
 Pour Ideogram 4.6 et P-Image Ideogram, `/api/generate-preview` accepte une URL ou un chemin dans `images/` via `style_image` dans le JSON. Pour utiliser un fichier avant de sauvegarder le style, envoyer le fichier dans `style_image` et le JSON dans `preview` avec `multipart/form-data`. Un style enregistré fournit son image lorsque `style_image` est absent. En lot, chaque style fournit sa propre image et les styles P-Image Ideogram partagent la description de la scène.
 
@@ -157,6 +157,8 @@ let prompt = style.prompt
 | `PUT` | `/api/styles/:id` | Modifier un style |
 | `DELETE` | `/api/styles/:id` | Supprimer un style |
 | `POST` | `/api/upload` | Uploader une image |
+| `POST` | `/api/style-drafts` | Ouvrir un brouillon. Envoyer son identifiant dans `X-Style-Draft` pour les traitements du formulaire. |
+| `DELETE` | `/api/style-drafts/:id` | Annuler les traitements et supprimer les images temporaires du brouillon |
 | `POST` | `/api/upscale-style-image` | Agrandir la référence. Le champ `output_format=webp` sélectionne le WebP. |
 | `POST` | `/api/analyze` | Analyser une image avec l'IA |
 | `DELETE` | `/api/previews` | Supprimer les fichiers d’aperçu transmis dans `urls` qui ne sont utilisés par aucun style |
