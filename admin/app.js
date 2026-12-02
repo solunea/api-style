@@ -1,6 +1,7 @@
 const API = '';
 const PREVIEW_SETTINGS_KEY = 'preview-generation-settings';
 const DEFAULT_PREVIEW_SETTINGS = {
+  palette_mode: 'reference',
   primary_color: '#0b1f46',
   accent_color: '#d4af37',
   secondary_color: '#fffff0',
@@ -53,6 +54,7 @@ function getPreviewSettings() {
   const settings = { ...DEFAULT_PREVIEW_SETTINGS };
   const strength = parseFloat(document.getElementById('preview-setting-strength').value);
 
+  settings.palette_mode = document.getElementById('preview-setting-palette').value;
   settings.primary_color = document.getElementById('preview-setting-primary-color').value || DEFAULT_PREVIEW_SETTINGS.primary_color;
   settings.accent_color = document.getElementById('preview-setting-accent-color').value || DEFAULT_PREVIEW_SETTINGS.accent_color;
   settings.secondary_color = document.getElementById('preview-setting-secondary-color').value || DEFAULT_PREVIEW_SETTINGS.secondary_color;
@@ -74,15 +76,25 @@ function loadPreviewSettings() {
   }
 
   const settings = { ...DEFAULT_PREVIEW_SETTINGS, ...saved };
+  const palette = document.getElementById('preview-setting-palette');
+  const savedColors = ['primary_color', 'accent_color', 'secondary_color']
+    .some(key => settings[key] !== DEFAULT_PREVIEW_SETTINGS[key]);
+  const paletteMode = saved?.palette_mode ?? (savedColors ? 'custom' : 'reference');
+  palette.value = paletteMode === 'custom' ? 'custom' : 'reference';
   document.getElementById('preview-setting-primary-color').value = settings.primary_color;
   document.getElementById('preview-setting-accent-color').value = settings.accent_color;
   document.getElementById('preview-setting-secondary-color').value = settings.secondary_color;
   document.getElementById('preview-setting-background-color').value = settings.background_color;
   document.getElementById('preview-setting-strength').value = settings.strength;
 
+  function onSettingChange(event) {
+    if (event.currentTarget.hasAttribute('data-palette-color')) palette.value = 'custom';
+    savePreviewSettings();
+  }
+  palette.addEventListener('change', savePreviewSettings);
   document.querySelectorAll('.global-preview-settings input').forEach((input) => {
-    input.addEventListener('input', savePreviewSettings);
-    input.addEventListener('change', savePreviewSettings);
+    input.addEventListener('input', onSettingChange);
+    input.addEventListener('change', onSettingChange);
   });
 }
 
@@ -638,7 +650,7 @@ function saveRefImage() {
 function updateRefThumb(src) {
   const thumb = document.getElementById('preview-ref-thumb');
   if (src) {
-    thumb.innerHTML = `<img src="${src}" alt="ref" onerror="this.parentElement.innerHTML='?'">`;
+    thumb.innerHTML = `<img src="${src}" alt="Scène de test" onerror="this.parentElement.innerHTML='?'">`;
   } else {
     thumb.innerHTML = '?';
   }
@@ -682,11 +694,23 @@ async function generatePreview() {
     if (referenceImage) body.reference_image = referenceImage;
     if (styleId) body.style_id = styleId;
 
-    const res = await fetch(`${API}/api/generate-preview`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(body),
-    });
+    let styleImage;
+    if (body.model === 'ideogram-ai/ideogram-4-6' || body.model === 'prunaai/p-image-ideogram') {
+      styleImage = document.getElementById('tab-upload').style.display === 'none'
+        ? document.getElementById('form-image-url').value.trim()
+        : selectedFile;
+    }
+    let request = { method: 'POST', headers: { 'Content-Type': 'application/json' } };
+    if (styleImage instanceof File) {
+      const formData = new FormData();
+      formData.append('preview', JSON.stringify(body));
+      formData.append('style_image', styleImage);
+      request = { method: 'POST', body: formData };
+    } else {
+      if (typeof styleImage === 'string') body.style_image = styleImage;
+      request.body = JSON.stringify(body);
+    }
+    const res = await fetch(`${API}/api/generate-preview`, request);
 
     if (!res.ok) {
       const err = await res.json();

@@ -4,12 +4,18 @@ import {readFileSync} from 'node:fs';
 import * as path from 'node:path';
 import {fileURLToPath} from 'node:url';
 import vm from 'node:vm';
-import {DEFAULT_STYLE_MODEL, IDEOGRAM_STYLE_MODEL as pImage, normalizeStyleModel, previewMode, buildPreviewRequest} from '../style-model.js';
+import {DEFAULT_STYLE_MODEL, IDEOGRAM_STYLE_MODEL as pImage, IDEOGRAM_4_6_STYLE_MODEL as ideogram46, normalizeStyleModel, previewMode, buildPreviewRequest} from '../style-model.js';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 const reference = 'images/reference.png';
 const scene = 'A forest beside a lake. The sign reads "R&D $& {{primary_color}}".';
 const subjectDetails = 'One black cat with pointed ears, large white eyes and thin whiskers.';
+const uploadedReference = 'https://api.replicate.com/v1/files/source';
+const pImageStyle = {
+  look: 'Retro pixel art with stair-stepped outlines, checkerboard dithering and pale yellow light.',
+  cutout: 'Crisp pixel clusters and dark stair-stepped outlines around the subject.',
+  palette: {primary_color: 'butter yellow', secondary_color: 'tangerine', accent_color: 'dark umber', background_color: 'blue'}
+};
 
 // Exercise the real routes and export builder against in-memory storage and Replicate.
 function server(styles = [], { failSubjectDescription = false } = {}) {
@@ -17,13 +23,15 @@ function server(styles = [], { failSubjectDescription = false } = {}) {
     [path.join(root, 'data', 'styles.json'), JSON.stringify(styles)],
     [path.join(root, reference), Buffer.from('image')]
   ]);
-  const routes = new Map(), calls = [];
+  const routes = new Map(), calls = [], uploads = [];
   const app = {use() {}, listen() {}};
   for (const method of ['get', 'post', 'put', 'delete']) app[method] = (route, ...handlers) => routes.set(`${method} ${route}`, handlers.at(-1));
   const express = Object.assign(() => app, {json() {}, static() {}});
   const replicate = {run: async (model, {input}) => {
     calls.push({model, input});
-    if (model === 'google/gemini-3.1-pro') return JSON.stringify({prompt: '{{subject}}'});
+    if (model === 'google/gemini-3.1-pro') {
+      return JSON.stringify(input.prompt.startsWith('Extract the visual style of this single image') ? pImageStyle : {prompt: '{{subject}}'});
+    }
     if (model === 'openai/gpt-5-nano') {
       if (input.prompt.startsWith("Describe the main subject's visual identity")) {
         if (failSubjectDescription) throw new Error('Vision unavailable');
@@ -33,19 +41,26 @@ function server(styles = [], { failSubjectDescription = false } = {}) {
     }
     return ['https://example.test/image.webp'];
   }};
+  replicate.files = {create: async image => {
+    uploads.push(image);
+    return {urls: {get: uploadedReference}};
+  }};
   const source = readFileSync(new URL('../server.js', import.meta.url), 'utf8')
     .replace(/^import .*;\r?$/gm, '').replaceAll('import.meta.url', JSON.stringify(new URL('../server.js', import.meta.url).href));
   vm.runInNewContext(source, {
-    ...path, fileURLToPath, IDEOGRAM_STYLE_MODEL: pImage, normalizeStyleModel, previewMode, buildPreviewRequest,
+    ...path, fileURLToPath, DEFAULT_STYLE_MODEL, IDEOGRAM_STYLE_MODEL: pImage, IDEOGRAM_4_6_STYLE_MODEL: ideogram46,
+    normalizeStyleModel, previewMode, buildPreviewRequest,
     express, cors() {}, multer: () => ({single: () => () => {}}), Replicate: function () {return replicate;},
     readFileSync: file => files.get(file), writeFileSync: (file, data) => files.set(file, data),
     existsSync: file => files.has(file), mkdirSync() {}, unlinkSync: file => files.delete(file),
+    readdirSync: folder => [...files.keys()].filter(file => path.dirname(file) === folder).map(file => path.basename(file)),
+    statSync: () => ({mtime: new Date(0)}),
     promisify: () => () => {}, execCb() {},
-    process: {env: {}}, console: {log() {}, error() {}, warn() {}}, Buffer,
+    process: {env: {}}, console: {log() {}, error() {}, warn() {}}, Buffer, Blob,
     fetch: async () => ({ok: true, arrayBuffer: async () => new ArrayBuffer(8)})
   });
   return {
-    files, calls,
+    files, calls, uploads,
     async request(method, route, body = {}, id, file) {
       const result = {status: 200};
       const response = {status(code) {result.status = code; return this;}, json(data) {result.body = JSON.parse(JSON.stringify(data));}};
@@ -58,7 +73,7 @@ function server(styles = [], { failSubjectDescription = false } = {}) {
 
 test('creation, partial update, validation and JSON exports retain each style model', async () => {
   const api = server();
-  for (const [title, model] of [['Default', undefined], ['Ideogram', pImage]]) {
+  for (const [title, model] of [['Default', undefined], ['Ideogram', pImage], ['Ideogram 4.6', ideogram46]]) {
     const result = await api.request('post', '/api/styles', {title, model});
     assert.equal(result.status, 201);
     assert.equal(result.body.model, model || DEFAULT_STYLE_MODEL);
@@ -72,8 +87,9 @@ test('creation, partial update, validation and JSON exports retain each style mo
     assert.equal(api.files.get(path.join(root, 'data', 'styles.json')), before);
   }
   const index = JSON.parse(api.files.get(path.join(root, 'api', 'styles.json')));
-  assert.deepEqual(index.map(style => style.model), [DEFAULT_STYLE_MODEL, pImage]);
+  assert.deepEqual(index.map(style => style.model), [DEFAULT_STYLE_MODEL, pImage, ideogram46]);
   assert.equal(JSON.parse(api.files.get(path.join(root, 'api', 'styles', 'ideogram.json'))).model, pImage);
+  assert.equal(JSON.parse(api.files.get(path.join(root, 'api', 'styles', 'ideogram-4-6.json'))).model, ideogram46);
   const changed = await api.request('put', '/api/styles/:id', {model: DEFAULT_STYLE_MODEL}, 'ideogram');
   assert.equal(changed.body.model, DEFAULT_STYLE_MODEL);
 });
@@ -87,6 +103,9 @@ test('legacy styles expose Z-Image Turbo without changing their prompts', async 
 
 test('image analysis uses the selected prompt profile for uploaded and stored images', async () => {
   const api = server();
+  assert.equal((await api.request('post', '/api/analyze', {model: ideogram46, image_path: reference})).status, 200);
+  assert.match(api.calls.at(-1).input.prompt, /four reusable English prompt strings for Ideogram 4\.6/);
+  assert.match(api.calls.at(-1).input.prompt, /reference's actual palette/);
   for (const [body, file] of [
     [{model: pImage, image_path: reference}],
     [{model: pImage}, {path: path.join(root, reference), mimetype: 'image/png'}]
@@ -126,6 +145,7 @@ test('single preview uses an unsaved model selection and describes a reference o
   for (const {input} of api.calls.slice(1)) {
     assert.match(input.prompt, /A forest beside a lake/);
     assert.equal(input.thinking, 'very low');
+    assert.equal(input.prompt_upsampling, true);
     assert.equal(input.aspect_ratio, 'custom');
     assert.equal(input.width, 512);
     assert.equal(input.height, 512);
@@ -134,6 +154,100 @@ test('single preview uses an unsaved model selection and describes a reference o
     assert.equal('strength' in input, false);
   }
   assert.ok(result.body.url_removebg);
+});
+
+test('P-Image analyzes the scene and uploaded style independently and uses the palette in both previews', async () => {
+  const api = server();
+  const photo = path.join(root, 'uploads', 'p-image-draft');
+  api.files.set(photo, Buffer.from('pixel style'));
+  const result = await api.request('post', '/api/generate-preview', {preview: JSON.stringify({
+    model: pImage, reference_image: reference, mode: 'direct',
+    prompt: '{{subject}} in {{primary_color}}', prompt_removebg: 'Separate {{subject}} from {{background_color}}',
+    preview_settings: {primary_color: '#162f52', background_color: '#f7f7f7'}
+  })}, undefined, {path: photo, mimetype: 'image/jpeg'});
+  assert.equal(result.status, 200, JSON.stringify(result.body));
+  assert.equal(api.files.has(photo), false);
+
+  const sceneAnalyses = api.calls.filter(call => call.model === 'openai/gpt-5-nano');
+  assert.equal(sceneAnalyses.length, 1);
+  assert.deepEqual([...sceneAnalyses[0].input.image_input], [`data:image/png;base64,${Buffer.from('image').toString('base64')}`]);
+  const styleAnalyses = api.calls.filter(call => call.model === 'google/gemini-3.1-pro');
+  assert.equal(styleAnalyses.length, 1);
+  assert.deepEqual([...styleAnalyses[0].input.images], [`data:image/jpeg;base64,${Buffer.from('pixel style').toString('base64')}`]);
+  const [standard, cutout] = api.calls.filter(call => call.model === pImage).map(call => call.input);
+  assert.equal(standard.prompt, `${pImageStyle.look}\n\n${scene} in butter yellow`);
+  assert.equal(cutout.prompt, `${pImageStyle.cutout} Uniform #f7f7f7 (rgb 247, 247, 247) backdrop to all edges.\n\nSeparate ${scene} from #f7f7f7 (rgb 247, 247, 247)`);
+  for (const input of [standard, cutout]) {
+    assert.equal(input.thinking, 'very low');
+    assert.equal(input.prompt_upsampling, false);
+    assert.equal(input.images, undefined);
+    assert.equal(input.image, undefined);
+  }
+});
+
+test('Ideogram previews use selected colors with a style image in single and batch generation', async () => {
+  const styles = [pImage, ideogram46].map((model, index) => ({
+    id: `style-${index}`, model, image: reference,
+    prompt: 'Layered ink collage in {{primary_color}}, {{secondary_color}}, and {{accent_color}}.',
+    prompt_removebg: 'Layered ink collage with a clear outline.'
+  }));
+  const settings = {palette_mode: 'custom', primary_color: '#162f52', secondary_color: '#759c75', accent_color: '#c23576', background_color: '#f7e6d5'};
+
+  for (const [route, body, modelStyles] of [
+    ['/api/generate-preview', {...styles[0], style_image: reference}, styles.slice(0, 1)],
+    ['/api/generate-all-previews', {}, styles]
+  ]) {
+    const api = server(styles);
+    const result = await api.request('post', route, {...body, preview_settings: settings});
+    assert.equal(result.status, 200, JSON.stringify(result.body));
+
+    const analysis = api.calls.find(call => call.model === 'google/gemini-3.1-pro').input.prompt;
+    assert.match(analysis, /Recolor the visual treatment before describing it/);
+    for (const color of [settings.primary_color, settings.secondary_color, settings.accent_color]) {
+      assert.ok(analysis.includes(color));
+    }
+
+    for (const {model} of modelStyles) {
+      const inputs = api.calls.filter(call => call.model === model).map(call => call.input);
+      assert.equal(inputs.length, 2);
+      const [standard, cutout] = inputs;
+      for (const input of inputs) {
+        assert.match(input.prompt, /#162f52 \(rgb 22, 47, 82\) as the dominant color/);
+        assert.match(input.prompt, /#759c75 \(rgb 117, 156, 117\) for supporting areas/);
+        assert.match(input.prompt, /#c23576 \(rgb 194, 53, 118\) for smaller accents/);
+      }
+      assert.match(standard.prompt, /Layered ink collage in #162f52/);
+      assert.doesNotMatch(standard.prompt, /#f7e6d5/);
+      assert.match(cutout.prompt, /uniform #f7e6d5 \(rgb 247, 230, 213\) backdrop/i);
+    }
+  }
+});
+
+test('P-Image uses each saved style image and one common scene description in a batch', async () => {
+  const watercolor = 'https://example.test/paint.webp';
+  const pixel = 'images/pixel.png';
+  const api = server([
+    {id: 'p1', model: pImage, image: watercolor, prompt: 'Watercolor of {{subject}}'},
+    {id: 'p2', model: pImage, image: pixel, prompt: '{{subject}} in {{secondary_color}}', prompt_removebg: '{{subject}} cutout'}
+  ]);
+  api.files.set(path.join(root, pixel), Buffer.from('pixel'));
+  const result = await api.request('post', '/api/generate-all-previews', {mode: 'direct', reference_image: reference});
+  assert.equal(result.status, 200, JSON.stringify(result.body));
+  assert.equal(result.body.generated.length, 2);
+  assert.equal(api.calls.filter(call => call.model === 'openai/gpt-5-nano').length, 1);
+  assert.deepEqual(api.calls.filter(call => call.model === 'google/gemini-3.1-pro').map(call => call.input.images[0]).sort(),
+    [`data:image/png;base64,${Buffer.from('pixel').toString('base64')}`, watercolor]);
+  assert.equal(api.calls.filter(call => call.model === pImage).length, 3);
+});
+
+test('P-Image uses the sample subject when a style image is the only reference', async () => {
+  const api = server();
+  const result = await api.request('post', '/api/generate-preview', {
+    model: pImage, style_image: 'https://example.test/paint.webp', prompt: 'Matte ink on paper'
+  });
+  assert.equal(result.status, 200, JSON.stringify(result.body));
+  assert.deepEqual(api.calls.map(call => call.model), ['google/gemini-3.1-pro', pImage]);
+  assert.equal(api.calls[1].input.prompt, `${pImageStyle.look}\n\na luxury perfume bottle\n\nMatte ink on paper`);
 });
 
 test('direct Z-Image previews use the same subject details and original image for both variants', async () => {
@@ -172,6 +286,86 @@ test('direct Z-Image previews still use the original image when the subject anal
   assert.doesNotMatch(input.prompt, /luxury perfume bottle/);
 });
 
+test('Ideogram 4.6 sends the reference to both previews without a scene description and lists the PNGs', async () => {
+  const api = server([{id: 'style', model: ideogram46}]);
+  const result = await api.request('post', '/api/generate-preview', {
+    style_id: 'style', mode: 'vlm', reference_image: reference,
+    prompt: '{{subject}} in blue ink', prompt_removebg: 'Ink illustration against a uniform {{background_color}} backdrop'
+  });
+  assert.equal(result.status, 200, JSON.stringify(result.body));
+  assert.deepEqual(api.calls.map(call => call.model), [ideogram46, ideogram46]);
+  for (const {input} of api.calls) {
+    assert.deepEqual(input.images, [`data:image/png;base64,${Buffer.from('image').toString('base64')}`]);
+    assert.equal(input.size, 'source');
+    assert.equal(input.strength, undefined);
+    assert.match(input.prompt, /^Restyle the source image/);
+  }
+  assert.match(api.calls[0].input.prompt, /the scene in the source image in blue ink/);
+  assert.match(api.calls[1].input.prompt, /uniform white backdrop/);
+  assert.deepEqual(api.uploads, []);
+  const paths = [result.body.url, result.body.url_removebg].sort();
+  assert.ok(paths.every(url => /^images\/preview-.+\.png$/.test(url)));
+  api.files.set(path.join(root, 'images', 'preview-source.png'), Buffer.from('source'));
+  const previews = await api.request('get', '/api/previews');
+  assert.deepEqual(previews.body.map(preview => preview.url).sort(), paths);
+});
+
+test('Ideogram 4.6 uploads a large local reference once for a batch and reuses it for each variant', async () => {
+  const api = server([
+    {id: 'first', prompt: 'Ink illustration', prompt_removebg: 'White backdrop', model: ideogram46, image: 'images/ink.png'},
+    {id: 'second', prompt: 'Watercolor', model: ideogram46, image: 'https://example.test/paint.webp'}
+  ]);
+  const bytes = Buffer.alloc(300_000);
+  api.files.set(path.join(root, reference), bytes);
+  api.files.set(path.join(root, 'images', 'ink.png'), Buffer.from('ink'));
+  const result = await api.request('post', '/api/generate-all-previews', {mode: 'direct', reference_image: reference});
+  assert.equal(result.status, 200, JSON.stringify(result.body));
+  assert.equal(result.body.generated.length, 2);
+  assert.equal(api.uploads.length, 1);
+  assert.equal(api.uploads[0].type, 'image/png');
+  assert.deepEqual(Buffer.from(await api.uploads[0].arrayBuffer()), bytes);
+  assert.deepEqual(api.calls.map(call => [call.model, call.input.images[0]]), Array(3).fill([ideogram46, uploadedReference]));
+  assert.deepEqual(api.calls.filter(({input}) => !input.prompt.includes('Watercolor')).map(({input}) => input.images[1]),
+    Array(2).fill(`data:image/png;base64,${Buffer.from('ink').toString('base64')}`));
+  assert.equal(api.calls.find(({input}) => input.prompt.includes('Watercolor')).input.images[1], 'https://example.test/paint.webp');
+});
+
+test('Ideogram 4.6 uses an uploaded style photo in both variants before saving the style', async () => {
+  const api = server();
+  const photo = path.join(root, 'uploads', 'draft');
+  api.files.set(photo, Buffer.from('style'));
+  const result = await api.request('post', '/api/generate-preview', {preview: JSON.stringify({
+    model: ideogram46, mode: 'vlm', reference_image: reference,
+    prompt: '{{subject}} in warm {{primary_color}}', prompt_removebg: 'Ink against {{background_color}}',
+    preview_settings: {primary_color: '#162f52', background_color: '#f7f7f7'}
+  })}, undefined, {path: photo, mimetype: 'image/jpeg'});
+  assert.equal(result.status, 200, JSON.stringify(result.body));
+  assert.equal(api.files.has(photo), false);
+  assert.deepEqual(api.calls.map(call => call.model), [ideogram46, ideogram46]);
+  for (const {input} of api.calls) {
+    assert.deepEqual(input.images, [`data:image/png;base64,${Buffer.from('image').toString('base64')}`,
+      `data:image/jpeg;base64,${Buffer.from('style').toString('base64')}`]);
+    assert.equal(input.quality, 'very_low');
+    assert.equal(input.size, 'source');
+    assert.match(input.prompt, /Image 2 is the visual style reference/);
+    assert.doesNotMatch(input.prompt, /#162f52/);
+  }
+  assert.match(api.calls[0].input.prompt, /in warm style-reference primary hue/);
+  assert.match(api.calls[1].input.prompt, /uniform #f7f7f7 \(rgb 247, 247, 247\) backdrop/);
+});
+
+test('Ideogram 4.6 can use the style image as the only visual reference', async () => {
+  const api = server();
+  const result = await api.request('post', '/api/generate-preview', {
+    model: ideogram46, style_image: 'https://example.test/inks.png', prompt: 'Gentle cross-hatching'
+  });
+  assert.equal(result.status, 200, JSON.stringify(result.body));
+  assert.equal(api.calls.length, 1);
+  const {input} = api.calls[0];
+  assert.deepEqual(input.images, ['https://example.test/inks.png']);
+  assert.match(input.prompt, /^Image 1 is the visual style reference\. Create a new image of a luxury perfume bottle/);
+  assert.equal(input.size, 'auto');
+});
 test('batch previews reuse one description per model in direct mode', async () => {
   const api = server([
     {id: 'z', prompt: 'Z {{subject}}', model: DEFAULT_STYLE_MODEL},
@@ -203,28 +397,31 @@ test('batch previews reuse one description per model in direct mode', async () =
 test('mixed VLM previews describe the reference once per model and support older templates', async () => {
   const api = server([
     {id: 'z', prompt: 'Ink illustration'},
-    {id: 'p', prompt: '{{subject}}\nWatercolor', model: pImage}
+    {id: 'p', prompt: '{{subject}}\nWatercolor', model: pImage},
+    {id: 'i', prompt: '{{subject}}\nPencil', model: ideogram46}
   ]);
   const result = await api.request('post', '/api/generate-all-previews', {
     mode: 'vlm', reference_image: 'https://example.test/reference.png'
   });
   assert.equal(result.status, 200, JSON.stringify(result.body));
-  assert.equal(result.body.generated.length, 2);
+  assert.equal(result.body.generated.length, 3);
   const descriptions = api.calls.filter(call => call.model === 'openai/gpt-5-nano');
   assert.equal(descriptions.length, 2);
   assert.match(descriptions[0].input.prompt, /describing this scene for Z-Image Turbo/);
   assert.match(descriptions[1].input.prompt, /visible scene for P-Image-Ideogram/);
   assert.equal(api.calls.find(call => call.model === DEFAULT_STYLE_MODEL).input.prompt, `${scene} Ink illustration`);
+  assert.deepEqual(api.calls.find(call => call.model === ideogram46).input.images, ['https://example.test/reference.png']);
 });
 
 test('previews without references keep the selected text-to-image model; invalid requests make no call', async () => {
   const api = server();
-  for (const model of [DEFAULT_STYLE_MODEL, pImage]) {
+  for (const model of [DEFAULT_STYLE_MODEL, pImage, ideogram46]) {
     assert.equal((await api.request('post', '/api/generate-preview', {model, prompt: 'A cat', mode: 'direct'})).status, 200);
     assert.equal(api.calls.at(-1).model, model);
   }
   assert.equal((await api.request('post', '/api/generate-preview', {model: 'bad', prompt: 'A cat'})).status, 400);
-  assert.equal(api.calls.length, 2);
+  assert.equal(api.calls.length, 3);
+  assert.deepEqual(api.calls.at(-1).input, {prompt: 'A cat', quality: 'very_low', size: 'auto'});
 });
 
 test('preview dimensions keep the previous 1024 pixel limit', async () => {

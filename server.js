@@ -3,13 +3,13 @@ import express from 'express';
 import cors from 'cors';
 import multer from 'multer';
 import { readFileSync, writeFileSync, existsSync, mkdirSync, unlinkSync, copyFileSync, readdirSync, statSync } from 'fs';
-import { join, dirname, extname } from 'path';
+import { join, dirname, extname, sep } from 'path';
 import { fileURLToPath } from 'url';
 import { execSync, exec as execCb } from 'child_process';
 import { promisify } from 'util';
 const execAsync = promisify(execCb);
 import Replicate from 'replicate';
-import { IDEOGRAM_STYLE_MODEL, normalizeStyleModel, previewMode, buildPreviewRequest } from './style-model.js';
+import { DEFAULT_STYLE_MODEL, IDEOGRAM_STYLE_MODEL, IDEOGRAM_4_6_STYLE_MODEL, normalizeStyleModel, previewMode, buildPreviewRequest } from './style-model.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const DATA_FILE = join(__dirname, 'data', 'styles.json');
@@ -243,7 +243,9 @@ Perform an exhaustive forensic analysis of the artistic execution of this image,
 - **Atmosphere & emotional register**: What specific visual devices create the mood?
 - **Edge treatment**: How do subject edges behave in this style? Clean vector-cut silhouette, soft feathered transitions, painterly ragged edges?
 
-STEP 2 — GENERATE ALL PROMPT VARIANTS IN ONE PASS
+STEP 2 — GENERATE ALL PROMPT VARIANTS IN ONE PASS`;
+
+const STYLE_ANALYSIS_COLOR_RULES = `
 Variables available (use ONLY these, no others): {{subject}} (complete user scene brief — USE THIS INSTEAD OF THE ACTUAL IMAGE CONTENT), {{primary_color}}, {{secondary_color}}, {{accent_color}}, {{background_color}} (solid surface color for remove-bg compositing only).
 
 COLOR PLACEMENT — Apply these rules to all four prompt variants:
@@ -252,6 +254,16 @@ COLOR PLACEMENT — Apply these rules to all four prompt variants:
 - Place each variable directly in the sentence describing where its color is applied. Specify the surface or mark, its position relative to the forms, and its coverage. Base these choices on the reference's distribution and contrast. Describe reusable visual roles so that the style can apply to a different scene, and preserve any subject colors specified in the scene brief.
 - Worked example: dark blue shapes on a pale blue field use one variable: "Dark {{primary_color}} fills the main shapes, with a pale tint of the same hue across the surrounding field." If those shapes also have small orange marks, add "Tiny {{accent_color}} marks punctuate a few edges." The palette now has two variables. The pale blue field still uses a tint of the primary hue because the field and shapes share the same hue family.
 - Keep each variable tied to the same role across variants. If its area is removed, drop that placement instead of moving the color to a different element. Use {{background_color}} only for the compositing surface. Before returning the JSON, check each variant against the number of hue families observed in the reference.`;
+
+const IDEOGRAM_4_6_STYLE_PROMPT_RULES = `
+Write four reusable English prompt strings for Ideogram 4.6 in clear, active instructions. Use the literal {{subject}} for the scene and {{background_color}} for the solid cutout surface. Describe the reference's actual palette with concrete color names, saturation, tonal relationships and coverage.
+
+- "prompt": put {{subject}} on its own line. Follow it with an instruction to re-create the scene in the exact visual medium. Give a concrete action to reproduce the most characteristic effect. Explain its strength, scale and placement, and tell the generator to introduce suitable peripheral shapes or change secondary details when needed to make it visible. For a slow shutter look, instruct the model to add broad ghosted trails sweeping through the foreground and edges, around a still, sharp center. Preserve the subject's identity and framing. Give an explicit instruction to recolor the scene across the entire frame, including objects with originally different colors, into the reference palette. Finish with the edge and surface treatment that identify the reference.
+- "prompt_removebg": put {{subject}} on its own line. Apply the same palette and surface treatment to the main subjects. Keep their outlines readable and isolate them against a clean uniform {{background_color}} backdrop that extends to all edges.
+- "background_prompt": specify how to render a subject-free environment with the reference's medium, palette and texture. Leave the foreground open. Omit {{subject}}.
+- "background_prompt_removebg": direct the same rendering into a foreground overlay around the edges with an open center, and describe its transition to {{background_color}}. Omit {{subject}}.
+
+Use the reference's actual color intensity and lighting. For a muted reference, explicitly reduce the saturation of vivid source objects and map their colors into the reference palette. Describe light by its visible softness, warmth and contrast. Prefer precise actions such as "Rephotograph", "Regrade", "Redraw" or "Rebuild". Keep each variant concise and portable across scenes.`;
 
 const Z_IMAGE_TURBO_STYLE_PROMPT_RULES = `
 Write four reusable English prompt strings for Z-Image Turbo. Describe the finished image in detailed, concrete sentences. Specify visible characteristics such as the thickness and regularity of contours, the shape and density of marks, the direction and hardness of shadows, and the scale and distribution of texture when they distinguish the reference style. Describe the intended appearance affirmatively, for example "uniform flat color fills" or "an open, empty foreground." Avoid negative-prompt blocks, tag lists, weighting syntax, quality labels, and abstract comparisons. Only the outer response is JSON.
@@ -286,8 +298,9 @@ Also include a "video" object with reusable video guidance for this visual style
 Return ONLY the raw JSON. No markdown, no code fences, no extra text.`;
 
 function styleAnalysisPrompt(model) {
-  const rules = model === IDEOGRAM_STYLE_MODEL ? IDEOGRAM_STYLE_PROMPT_RULES : Z_IMAGE_TURBO_STYLE_PROMPT_RULES;
-  return STYLE_ANALYSIS_PROMPT + rules + STYLE_METADATA_PROMPT;
+  if (model === IDEOGRAM_4_6_STYLE_MODEL) return STYLE_ANALYSIS_PROMPT + IDEOGRAM_4_6_STYLE_PROMPT_RULES + STYLE_METADATA_PROMPT;
+  const rules = model === DEFAULT_STYLE_MODEL ? Z_IMAGE_TURBO_STYLE_PROMPT_RULES : IDEOGRAM_STYLE_PROMPT_RULES;
+  return STYLE_ANALYSIS_PROMPT + STYLE_ANALYSIS_COLOR_RULES + rules + STYLE_METADATA_PROMPT;
 }
 
 // Helper: parse raw model output into JSON
@@ -485,26 +498,44 @@ async function describeReference(image, prompt) {
   return subject;
 }
 
-// Helper: resolve a reference_image field to a data URI
-function resolveImageToDataUri(reference_image) {
-  if (reference_image.startsWith('http://') || reference_image.startsWith('https://')) {
-    return reference_image;
+async function preparePreviewImage(buffer, mimeType, uploadLargeFile) {
+  if (uploadLargeFile && buffer.length > 256 * 1024) {
+    const file = await replicate.files.create(new Blob([buffer], { type: mimeType }));
+    return file.urls.get;
   }
-  const refPath = join(__dirname, reference_image);
-  if (!existsSync(refPath)) throw new Error('Image de référence introuvable');
-  const refBuffer = readFileSync(refPath);
-  const refBase64 = refBuffer.toString('base64');
-  const ext = extname(reference_image).toLowerCase();
+  return `data:${mimeType};base64,${buffer.toString('base64')}`;
+}
+
+async function resolvePreviewImage(referenceImage, uploadLargeFile) {
+  if (referenceImage.startsWith('http://') || referenceImage.startsWith('https://')) {
+    return referenceImage;
+  }
+  const refPath = join(__dirname, referenceImage);
+  if (!refPath.startsWith(IMAGES_DIR + sep) || !existsSync(refPath)) {
+    throw new Error('Image de référence introuvable');
+  }
+  const ext = extname(referenceImage).toLowerCase();
   const mimeMap = { '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.png': 'image/png', '.gif': 'image/gif', '.webp': 'image/webp' };
-  const mimeType = mimeMap[ext] || 'image/jpeg';
-  return `data:${mimeType};base64,${refBase64}`;
+  return preparePreviewImage(readFileSync(refPath), mimeMap[ext] || 'image/jpeg', uploadLargeFile);
+}
+
+async function preparePreviewStyle(model, styleImage, previewSettings, uploadFile) {
+  const direct = model === IDEOGRAM_4_6_STYLE_MODEL;
+  if ((!direct && model !== IDEOGRAM_STYLE_MODEL) || (!styleImage && !uploadFile)) return {};
+  const image = uploadFile
+    ? await preparePreviewImage(readFileSync(uploadFile.path), uploadFile.mimetype, direct)
+    : await resolvePreviewImage(styleImage, direct);
+  return direct ? { styleImage: image } : { styleAnalysis: await analyzePImageStyle(image, previewSettings) };
 }
 
 async function preparePreviewReference(model, mode, referenceImage) {
   const referenceMode = previewMode(model, mode, referenceImage);
   if (!referenceImage || (referenceMode !== 'direct' && referenceMode !== 'vlm')) return {};
 
-  const image = resolveImageToDataUri(referenceImage);
+  const isIdeogram46 = model === IDEOGRAM_4_6_STYLE_MODEL;
+  const image = await resolvePreviewImage(referenceImage, isIdeogram46);
+  if (isIdeogram46) return { image, subject: 'the scene in the source image' };
+
   if (referenceMode === 'direct') {
     try {
       return { image, subject: await describeReference(image, Z_IMAGE_TURBO_SUBJECT_DESCRIPTION_PROMPT) };
@@ -518,10 +549,29 @@ async function preparePreviewReference(model, mode, referenceImage) {
   return { subject: await describeReference(image, prompt) };
 }
 
-// POST generate preview image with the style model on Replicate
-// Two modes:
-//   "direct"  → Z-Image Turbo img2img with the reference image and its subject description
-//   "vlm"     → describe reference image with openai/gpt-5-nano, then use the style's text-to-image model
+const P_IMAGE_VISUAL_STYLE_PROMPT = `Extract the visual style of this single image for applying it to an unrelated scene. Your answer will begin a text-to-image prompt for Pruna P-Image Ideogram. Describe the visual treatment independently of the depicted content.
+
+Use generic terms such as forms, main subjects, edges, background and foreground. Describe only medium, line and edge quality, scale and placement of marks, light, tone, saturation, palette and texture. Leave the depicted people, their appearance, props, poses, location, composition and writing out of the result. Name colors using standalone color phrases.
+
+Write a "look" of 40 to 65 words in English. Start with the distinctive medium and strongest effect. For motion blur, name the relationship between sharp details and broad ghosted trails and their placement. For a layered illustration, describe the kind, size and placement of overlays. Match the actual visual saturation.
+
+Write a short "cutout" that describes the same treatment on the main subjects. Let the individual preview set the backdrop. Return only JSON with "look", "cutout", and a "palette" object containing "primary_color", "secondary_color" and "accent_color" as concise, concrete color phrases. Keep these fields wholly reusable for new scenes.`;
+
+async function analyzePImageStyle(image, previewSettings) {
+  const prompt = previewSettings.palette_mode === 'custom'
+    ? `${P_IMAGE_VISUAL_STYLE_PROMPT}\n\nRecolor the visual treatment before describing it. ${previewPaletteInstruction(previewSettings)} Use ordinary color names that match these values in "look", "cutout" and "palette". Keep the medium, lighting, textures and placement of the marks from the reference.`
+    : P_IMAGE_VISUAL_STYLE_PROMPT;
+  const { look, cutout, palette } = await callGemini(prompt, image);
+  if (typeof look !== 'string' || !look.trim() || typeof cutout !== 'string' || !cutout.trim()) {
+    throw new Error("Le modèle d'analyse n'a pas décrit le rendu du style.");
+  }
+  const colors = {};
+  for (const key of ['primary_color', 'secondary_color', 'accent_color']) {
+    if (typeof palette?.[key] === 'string' && palette[key].trim()) colors[key] = palette[key].trim();
+  }
+  return { look: look.trim(), cutout: cutout.trim(), colors };
+}
+
 const PREVIEW_PROMPT_CHAR_LIMIT = 3500;
 const DEFAULT_PREVIEW_SETTINGS = {
   subject: 'a luxury perfume bottle',
@@ -536,6 +586,11 @@ const DEFAULT_PREVIEW_SETTINGS = {
 const PROMPT_VARIABLE_FALLBACKS = {
   mood: 'cinematic and polished',
   lighting: 'natural directional light matching the described scene',
+};
+const STYLE_REFERENCE_PALETTE = {
+  primary_color: 'style-reference primary hue',
+  secondary_color: 'style-reference supporting hue',
+  accent_color: 'style-reference accent hue',
 };
 
 function normalizePromptText(value) {
@@ -587,6 +642,7 @@ function describeColor(value) {
 
 function getPreviewSettings(input = {}) {
   const settings = { ...DEFAULT_PREVIEW_SETTINGS };
+  settings.palette_mode = input.palette_mode === 'custom' ? 'custom' : 'reference';
   for (const key of ['primary_color', 'accent_color', 'secondary_color', 'background_color']) {
     if (typeof input[key] === 'string' && input[key].trim()) {
       settings[key] = describeColor(input[key]);
@@ -598,21 +654,42 @@ function getPreviewSettings(input = {}) {
   return settings;
 }
 
-// Helper: resolve prompt with sample variables, generate image, save locally
-async function generateSinglePreview(rawPrompt, reference, previewSettings, model) {
+function previewPaletteInstruction({ primary_color, secondary_color, accent_color }) {
+  return `Render the styled areas with ${primary_color} as the dominant color, ${secondary_color} for supporting areas, and ${accent_color} for smaller accents. Use these hues whenever the visual style assigns a color, replacing any conflicting hues in the reference or style description.`;
+}
+
+function formatPreviewPrompt(rawPrompt, reference, previewSettings, model, cutout) {
   const template = String(rawPrompt || '');
-  const { image, subject = previewSettings.subject } = reference;
-  const stylePrompt = resolvePromptVariables(template, { ...previewSettings, subject });
-  const prompt = reference.subject && !template.includes('{{subject}}')
-    ? `${subject}\n\n${stylePrompt}`
-    : stylePrompt;
-  const resolvedPrompt = trimPromptAtBoundary(model === IDEOGRAM_STYLE_MODEL ? prompt.trim() : normalizePromptText(prompt));
+  const { image, styleImage, subject = previewSettings.subject } = reference;
+  const useReferencePalette = styleImage && previewSettings.palette_mode === 'reference';
+  const stylePrompt = resolvePromptVariables(template, { ...previewSettings, ...(useReferencePalette && STYLE_REFERENCE_PALETTE), subject });
+  let prompt = stylePrompt;
+  if (styleImage) {
+    const references = image
+      ? 'Image 1 is the scene to transform. Keep its main subjects, their poses, the recognizable composition and any readable text. Image 2 is the visual style reference.'
+      : `Image 1 is the visual style reference. Create a new image of ${subject}.`;
+    const colorTreatment = useReferencePalette ? 'Bring existing colors into the reference palette and level of saturation. ' : '';
+    const treatment = `Re-create the visuals in the reference style. ${colorTreatment}Match its contrast, light, texture and rendering techniques. Use the reference for its visual treatment only. Make its strongest effects clearly visible.`;
+    const framing = cutout
+      ? `Apply the treatment to the main subjects. Isolate them against a uniform ${previewSettings.background_color} backdrop that fills the entire background.`
+      : 'Carry the treatment across the full frame. Adapt peripheral details to reproduce the signature effects of the style.';
+    prompt = `${references}\n\n${treatment} ${framing}\n\n${stylePrompt}`;
+  } else if (model === IDEOGRAM_4_6_STYLE_MODEL && image) {
+    prompt = `Restyle the source image in the visual style below. Preserve the subjects, framing, composition and readable text.\n\n${stylePrompt}`;
+  } else if (reference.subject && !template.includes('{{subject}}')) {
+    prompt = `${subject}\n\n${stylePrompt}`;
+  }
+  return prompt;
+}
+
+async function generatePreviewImage(prompt, reference, previewSettings, model) {
+  const resolvedPrompt = trimPromptAtBoundary(model === DEFAULT_STYLE_MODEL ? normalizePromptText(prompt) : prompt.trim());
 
   console.log('--- PREVIEW PROMPT ---');
   console.log(resolvedPrompt.slice(0, 400) + '...');
   console.log('--- END PREVIEW PROMPT ---');
 
-  const request = buildPreviewRequest(model, resolvedPrompt, previewSettings, image);
+  const request = buildPreviewRequest(model, resolvedPrompt, previewSettings, reference.image, reference.styleImage);
   const output = await replicate.run(request.model, { input: request.input });
 
   const imageUrl = Array.isArray(output) ? String(output[0]) : String(output);
@@ -620,10 +697,34 @@ async function generateSinglePreview(rawPrompt, reference, previewSettings, mode
   if (!response.ok) throw new Error('Impossible de télécharger l\'image générée');
   const arrayBuffer = await response.arrayBuffer();
   const buffer = Buffer.from(arrayBuffer);
-  const filename = `preview-${Date.now()}-${Math.random().toString(36).slice(2, 6)}.webp`;
+  const extension = model === IDEOGRAM_4_6_STYLE_MODEL ? 'png' : 'webp';
+  const filename = `preview-${Date.now()}-${Math.random().toString(36).slice(2, 6)}.${extension}`;
   const destPath = join(IMAGES_DIR, filename);
   writeFileSync(destPath, buffer);
   return `images/${filename}`;
+}
+
+async function generateStylePreviews(style, reference, previewSettings, model) {
+  const templates = [style.prompt, style.prompt_removebg].filter(Boolean);
+  const { styleAnalysis } = reference;
+  const useCustomPalette = previewSettings.palette_mode === 'custom';
+  const settings = styleAnalysis
+    ? { ...previewSettings, ...(!useCustomPalette && styleAnalysis.colors), promptUpsampling: false }
+    : previewSettings;
+  const palette = useCustomPalette && (model === IDEOGRAM_STYLE_MODEL || model === IDEOGRAM_4_6_STYLE_MODEL)
+    ? previewPaletteInstruction(settings)
+    : '';
+  const promptReference = styleAnalysis ? { ...reference, subject: reference.subject ?? settings.subject } : reference;
+  const prompts = templates.map((template, index) => {
+    const cutout = index === 1;
+    const prompt = formatPreviewPrompt(template, promptReference, settings, model, cutout);
+    const rendering = styleAnalysis ? (cutout ? styleAnalysis.cutout : styleAnalysis.look) : '';
+    const backdrop = cutout && (styleAnalysis || (palette && !reference.styleImage))
+      ? `Uniform ${settings.background_color} backdrop to all edges.`
+      : '';
+    return [[rendering, backdrop].filter(Boolean).join(' '), palette, prompt].filter(Boolean).join('\n\n');
+  });
+  return Promise.all(prompts.map(prompt => generatePreviewImage(prompt, reference, settings, model)));
 }
 
 // Helper: delete old preview file if it exists
@@ -634,27 +735,27 @@ function deleteOldPreview(previewPath) {
   }
 }
 
-app.post('/api/generate-preview', async (req, res) => {
+app.post('/api/generate-preview', upload.single('style_image'), async (req, res) => {
   try {
-    const { prompt, prompt_removebg, reference_image, mode } = req.body;
-    const savedStyle = req.body.style_id ? readStyles().find(style => style.id === req.body.style_id) : null;
-    const model = normalizeStyleModel(req.body.model === undefined ? savedStyle?.model : req.body.model);
+    const body = req.file ? JSON.parse(req.body.preview) : req.body;
+    const { prompt, reference_image, mode, style_id } = body;
+    const savedStyle = style_id ? readStyles().find(style => style.id === style_id) : null;
+    const model = normalizeStyleModel(body.model === undefined ? savedStyle?.model : body.model);
     if (!prompt) return res.status(400).json({ error: 'Aucun prompt fourni' });
 
-    const previewSettings = getPreviewSettings(req.body.preview_settings);
-    const reference = await preparePreviewReference(model, mode, reference_image);
-
-    // Generate both previews in parallel
-    const tasks = [generateSinglePreview(prompt, reference, previewSettings, model)];
-    if (prompt_removebg) {
-      tasks.push(generateSinglePreview(prompt_removebg, reference, previewSettings, model));
-    }
-    const [previewUrl, previewRemovebgUrl] = await Promise.all(tasks);
+    const previewSettings = getPreviewSettings(body.preview_settings);
+    const styleImagePath = body.style_image ?? savedStyle?.image;
+    const [scene, visualStyle] = await Promise.all([
+      preparePreviewReference(model, mode, reference_image),
+      preparePreviewStyle(model, styleImagePath, previewSettings, req.file)
+    ]);
+    const reference = { ...scene, ...visualStyle };
+    const [previewUrl, previewRemovebgUrl] = await generateStylePreviews(body, reference, previewSettings, model);
 
     // Auto-save on the style if style_id is provided
-    if (req.body.style_id) {
+    if (style_id) {
       const styles = readStyles();
-      const idx = styles.findIndex((s) => s.id === req.body.style_id);
+      const idx = styles.findIndex((s) => s.id === style_id);
       if (idx !== -1) {
         deleteOldPreview(styles[idx].preview_image);
         styles[idx].preview_image = previewUrl;
@@ -673,6 +774,8 @@ app.post('/api/generate-preview', async (req, res) => {
   } catch (err) {
     console.error('Generate preview error:', err);
     res.status(err.status || 500).json({ error: `Erreur de génération : ${err.message}` });
+  } finally {
+    if (req.file && existsSync(req.file.path)) unlinkSync(req.file.path);
   }
 });
 
@@ -699,14 +802,9 @@ app.post('/api/generate-all-previews', async (req, res) => {
         if (!references.has(model)) {
           references.set(model, preparePreviewReference(model, mode, reference_image));
         }
-        const reference = await references.get(model);
-
-        // Generate standard + removebg previews in parallel
-        const tasks = [generateSinglePreview(style.prompt, reference, previewSettings, model)];
-        if (style.prompt_removebg) {
-          tasks.push(generateSinglePreview(style.prompt_removebg, reference, previewSettings, model));
-        }
-        const [previewUrl, previewRemovebgUrl] = await Promise.all(tasks);
+        const [scene, visualStyle] = await Promise.all([references.get(model), preparePreviewStyle(model, style.image, previewSettings)]);
+        const reference = { ...scene, ...visualStyle };
+        const [previewUrl, previewRemovebgUrl] = await generateStylePreviews(style, reference, previewSettings, model);
 
         return { type: 'success', style, previewUrl, previewRemovebgUrl };
       } catch (err) {
@@ -752,11 +850,15 @@ app.post('/api/generate-all-previews', async (req, res) => {
   }
 });
 
+function isPreviewImage(filename) {
+  return /^preview-\d+-[a-z0-9]{0,4}\.(webp|png)$/.test(filename);
+}
+
 // GET list all preview images
 app.get('/api/previews', (req, res) => {
   try {
     const files = readdirSync(IMAGES_DIR)
-      .filter(f => f.startsWith('preview-') && f.endsWith('.webp'))
+      .filter(isPreviewImage)
       .map(f => ({
         filename: f,
         url: `images/${f}`,
@@ -787,19 +889,17 @@ app.post('/api/push', async (req, res) => {
 
     // Cleanup orphaned preview files (not referenced by any style)
     const allPreviewImages = new Set(
-      styles.flatMap(s => [s.preview_image, s.preview_image_removebg]).filter(Boolean)
+      styles.flatMap(s => [s.image, s.preview_image, s.preview_image_removebg]).filter(Boolean)
     );
     const files = readdirSync(IMAGES_DIR);
     let deletedCount = 0;
-    for (const file of files) {
-      if (file.startsWith('preview-') && file.endsWith('.webp')) {
-        const filePath = `images/${file}`;
-        if (!allPreviewImages.has(filePath)) {
-          const fullPath = join(IMAGES_DIR, file);
-          if (existsSync(fullPath)) {
-            unlinkSync(fullPath);
-            deletedCount++;
-          }
+    for (const file of files.filter(isPreviewImage)) {
+      const filePath = `images/${file}`;
+      if (!allPreviewImages.has(filePath)) {
+        const fullPath = join(IMAGES_DIR, file);
+        if (existsSync(fullPath)) {
+          unlinkSync(fullPath);
+          deletedCount++;
         }
       }
     }

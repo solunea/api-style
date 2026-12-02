@@ -46,7 +46,7 @@ api-style/
 
 | Champ | Description |
 |---|---|
-| `model` | Modèle de génération du style : `prunaai/z-image-turbo` (par défaut, y compris si le champ est absent) ou `prunaai/p-image-ideogram`. Utilisé par les aperçus et par Cannelle. |
+| `model` | Modèle utilisé par les aperçus et par Cannelle. Valeurs possibles `prunaai/z-image-turbo` (par défaut), `prunaai/p-image-ideogram` et `ideogram-ai/ideogram-4-6`. |
 | `prompt` | Prompt principal pour générer une image dans ce style. Utilise des `{{variables}}` remplaçables. |
 | `background_prompt` | Prompt dédié au décor/environnement. Fonctionne en arrière-plan ET en premier plan (profondeur). |
 | `variables` | Liste des variables détectées dans le prompt (`subject`, `primary_color`, `accent_color`, etc.). |
@@ -69,15 +69,23 @@ Ouvre http://localhost:3003 — permet de :
 - Re-analyser les images existantes avec l'IA
 - Publier sur GitHub en un clic
 
-Le sélecteur **Modèle de génération** définit le modèle du style pour ses images et ses décors. Les aperçus avec et sans fond utilisent ce choix. La génération en lot respecte le modèle de chaque style. Avec P-Image Ideogram et une image de référence, le VLM décrit la scène avant la génération, même en mode direct. En mode **Image directe**, Z-Image Turbo reçoit l'image originale et une courte description des traits distinctifs du sujet. Une seule analyse alimente les deux variantes d'aperçu et les styles Z-Image Turbo du lot. Si l'analyse échoue, la génération se poursuit à partir de l'image. La **Force img2img** règle l'intensité de la transformation. Une valeur plus basse conserve davantage de détails de la référence.
+Le sélecteur **Modèle de génération** définit le modèle du style pour ses images et ses décors. Les aperçus avec et sans fond utilisent ce choix. La génération en lot respecte le modèle de chaque style.
+
+- **Ideogram 4.6** reçoit la scène de test choisie en haut de la page, l’image de style du formulaire et le prompt. Il conserve les proportions de la scène et reprend les effets visuels de l’image de style. Une image de style seule peut guider la génération du sujet d’exemple. La qualité d’aperçu est réglée sur `very_low`.
+- **P-Image Ideogram** analyse séparément la scène et l’image de style. Le rendu et la palette passent en tête du prompt, avant les détails de la scène. Les variantes avec et sans fond partagent cette analyse. Avec une image de style, la réécriture automatique du prompt est désactivée pour conserver ces instructions. Le modèle garde le réglage `very low`.
+- **Z-Image Turbo** reçoit en mode **Image directe** l'image originale et une courte description des traits distinctifs du sujet. Une seule analyse alimente les deux variantes d'aperçu et les styles Z-Image Turbo du lot. Si l'analyse échoue, la génération se poursuit à partir de l'image. Une **Force img2img** plus basse conserve davantage de détails de la référence.
+
+Le sélecteur **Palette Ideogram** permet de reprendre les teintes de l’image de style ou d’appliquer les couleurs principale, secondaire et d’accent des réglages. Modifier l’une de ces trois couleurs sélectionne **Couleurs choisies**. **Fond (détourage)** règle la couleur du fond uniforme de la variante à détourer. Les deux routes de génération acceptent `preview_settings.palette_mode` avec `reference` (par défaut) ou `custom`.
 
 Les routes de création/modification acceptent le champ `model`. Une création sans ce champ utilise Z-Image Turbo ; une modification sans ce champ conserve le choix existant. Une valeur non prise en charge renvoie une erreur 400. La route `/api/generate-preview` accepte aussi `model` pour tester un choix avant sauvegarde ; à défaut, elle utilise le modèle du `style_id`, puis Z-Image Turbo. Les exports liste et détail incluent ce champ.
+
+Pour Ideogram 4.6 et P-Image Ideogram, `/api/generate-preview` accepte une URL ou un chemin dans `images/` via `style_image` dans le JSON. Pour utiliser un fichier avant de sauvegarder le style, envoyer le fichier dans `style_image` et le JSON dans `preview` avec `multipart/form-data`. Un style enregistré fournit son image lorsque `style_image` est absent. En lot, chaque style fournit sa propre image et les styles P-Image Ideogram partagent la description de la scène.
 
 ### Auto-remplissage IA
 
 L'IA analyse l'image uploadée et génère automatiquement : titre, description, prompt, background prompt et tags.
 
-Choisissez le modèle avant de cliquer sur **Auto-remplir avec IA**. P-Image Ideogram utilise des descriptions courtes qui privilégient la composition et les traits distinctifs du style. Z-Image Turbo utilise des descriptions plus détaillées du rendu, notamment des contours, des ombres et des textures. Chaque modèle produit des variantes pour le fond et le détourage. La régénération en lot utilise le modèle enregistré de chaque style. Pour appliquer ces consignes à un style existant, relancez son auto-remplissage puis enregistrez le résultat.
+Choisissez le modèle avant de cliquer sur **Auto-remplir avec IA**. Ideogram 4.6 utilise des instructions courtes pour reproduire les effets distinctifs et la palette observée dans l’image de style. P-Image Ideogram privilégie une description concise de la composition et du rendu. Z-Image Turbo utilise des descriptions plus détaillées des contours, des ombres et des textures. Chaque modèle produit des variantes pour le fond et le détourage. La régénération en lot utilise le modèle enregistré de chaque style. Pour appliquer ces consignes à un style existant, relancez son auto-remplissage puis enregistrez le résultat.
 
 Les tags combinent 4 à 8 termes précis avec 3 à 6 mots-clés généraux en anglais, selon le style :
 - Ambiance : `childlike`, `playful`, `serious`, `professional`, `soft`, `colorful`, `dark`, `dreamy`.
