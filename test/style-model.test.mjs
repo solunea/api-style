@@ -4,6 +4,7 @@ import {readFileSync} from 'node:fs';
 import * as path from 'node:path';
 import {fileURLToPath} from 'node:url';
 import vm from 'node:vm';
+import sharp from 'sharp';
 import {DEFAULT_STYLE_MODEL, IDEOGRAM_STYLE_MODEL as pImage, IDEOGRAM_4_6_STYLE_MODEL as ideogram46, normalizeStyleModel, previewMode, buildPreviewRequest} from '../style-model.js';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
@@ -18,7 +19,7 @@ const pImageStyle = {
 };
 
 // Exercise the real routes and export builder against in-memory storage and Replicate.
-function server(styles = [], { failSubjectDescription = false } = {}) {
+function server(styles = [], { failSubjectDescription = false, generatedImage = new ArrayBuffer(8) } = {}) {
   const files = new Map([
     [path.join(root, 'data', 'styles.json'), JSON.stringify(styles)],
     [path.join(root, reference), Buffer.from('image')]
@@ -49,7 +50,7 @@ function server(styles = [], { failSubjectDescription = false } = {}) {
     .replace(/^import .*;\r?$/gm, '').replaceAll('import.meta.url', JSON.stringify(new URL('../server.js', import.meta.url).href));
   vm.runInNewContext(source, {
     ...path, fileURLToPath, DEFAULT_STYLE_MODEL, IDEOGRAM_STYLE_MODEL: pImage, IDEOGRAM_4_6_STYLE_MODEL: ideogram46,
-    normalizeStyleModel, previewMode, buildPreviewRequest,
+    normalizeStyleModel, previewMode, buildPreviewRequest, sharp,
     express, cors() {}, multer: () => ({single: () => () => {}}), Replicate: function () {return replicate;},
     readFileSync: file => files.get(file), writeFileSync: (file, data) => files.set(file, data),
     existsSync: file => files.has(file), mkdirSync() {}, unlinkSync: file => files.delete(file),
@@ -57,19 +58,56 @@ function server(styles = [], { failSubjectDescription = false } = {}) {
     statSync: () => ({mtime: new Date(0)}),
     promisify: () => () => {}, execCb() {},
     process: {env: {}}, console: {log() {}, error() {}, warn() {}}, Buffer, Blob,
-    fetch: async () => ({ok: true, arrayBuffer: async () => new ArrayBuffer(8)})
+    fetch: async () => ({ok: true, arrayBuffer: async () => generatedImage})
   });
   return {
     files, calls, uploads,
     async request(method, route, body = {}, id, file) {
       const result = {status: 200};
-      const response = {status(code) {result.status = code; return this;}, json(data) {result.body = JSON.parse(JSON.stringify(data));}};
+      const response = {
+        status(code) {result.status = code; return this;},
+        sendStatus(code) {result.status = code;},
+        set(headers) {result.headers = headers; return this;},
+        type() {return this;},
+        send(data) {result.body = data;},
+        json(data) {result.body = JSON.parse(JSON.stringify(data));}
+      };
       try {await routes.get(`${method} ${route}`)({body, params: {id}, file}, response);}
       catch (error) {result.status = error.status || 500; result.body = {error: error.message};}
       return result;
     }
   };
 }
+
+test('only a style reference below the requested long side goes through P-Image Upscale', async () => {
+  const png = (width, height) => sharp({create: {width, height, channels: 3, background: '#8ab'}}).png().toBuffer();
+  const api = server([], {generatedImage: await png(1250, 1560)});
+  const pathname = path.join(root, 'uploads', 'new-style');
+  const file = {path: pathname, mimetype: 'image/png'};
+
+  const transparent = await sharp({create: {
+    width: 736, height: 920, channels: 4, background: {r: 80, g: 100, b: 125, alpha: 0.5}
+  }}).png().toBuffer();
+  api.files.set(pathname, transparent);
+  const upscaled = await api.request('post', '/api/upscale-style-image', {min_side: '1536'}, undefined, file);
+  assert.equal(upscaled.status, 200);
+  const [prediction] = api.calls;
+  assert.equal(prediction.model, 'prunaai/p-image-upscale');
+  assert.equal(prediction.input.upscale_mode, 'factor');
+  assert.equal(prediction.input.factor, 1536 / 920);
+  assert.equal(prediction.input.enhance_realism, false);
+  assert.equal(prediction.input.enhance_details, false);
+  const {width, height, hasAlpha} = await sharp(upscaled.body).metadata();
+  assert.deepEqual([width, height], [1231, 1536]);
+  assert.equal(hasAlpha, true);
+  assert.equal(api.files.has(pathname), false);
+
+  api.files.set(pathname, await png(1600, 900));
+  const unchanged = await api.request('post', '/api/upscale-style-image', {min_side: '1536'}, undefined, file);
+  assert.equal(unchanged.status, 204);
+  assert.equal(api.files.has(pathname), false);
+  assert.equal(api.calls.length, 1);
+});
 
 test('creation, partial update, validation and JSON exports retain each style model', async () => {
   const api = server();

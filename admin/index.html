@@ -6,7 +6,7 @@
   <title>Style Manager</title>
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
-  <link rel="stylesheet" href="style.css?v=4">
+  <link rel="stylesheet" href="style.css?v=5">
 </head>
 <body>
   <div id="app">
@@ -194,7 +194,16 @@
                     <span>Cliquer ou glisser une image</span>
                   </div>
                 </div>
-                <div id="upload-status" class="upload-status" style="display:none"></div>
+                <div id="style-upscale-settings">
+                  <label for="form-style-min-side">Côté long minimal de l’image de style</label>
+                  <select id="form-style-min-side" onchange="resetStyleImagePreparation()">
+                    <option value="0">Taille originale</option>
+                    <option value="1024">1 024 px</option>
+                    <option value="1536" selected>1 536 px</option>
+                    <option value="2048">2 048 px</option>
+                  </select>
+                </div>
+                <div id="upload-status" class="upload-status" role="status" style="display:none"></div>
                 <button type="button" class="btn btn-ai" id="analyze-btn" onclick="analyzeImage()">🤖 Auto-remplir avec IA</button>
               </div>
               <div id="tab-url" class="tab-content" style="display:none">
@@ -264,6 +273,6 @@
     <div id="toast" class="toast"></div>
   </div>
 
-  <script src="app.js?v=8"></script>
+  <script src="app.js?v=9"></script>
 </body>
 </html>

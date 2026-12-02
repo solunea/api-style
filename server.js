@@ -9,6 +9,7 @@ import { execSync, exec as execCb } from 'child_process';
 import { promisify } from 'util';
 const execAsync = promisify(execCb);
 import Replicate from 'replicate';
+import sharp from 'sharp';
 import { DEFAULT_STYLE_MODEL, IDEOGRAM_STYLE_MODEL, IDEOGRAM_4_6_STYLE_MODEL, normalizeStyleModel, previewMode, buildPreviewRequest } from './style-model.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -221,6 +222,52 @@ app.post('/api/upload', upload.single('image'), (req, res) => {
     res.json({ url: `images/${filename}`, filename });
   } catch (err) {
     res.status(500).json({ error: err.message });
+  }
+});
+
+app.post('/api/upscale-style-image', upload.single('image'), async (req, res) => {
+  if (!req.file) return res.status(400).json({ error: 'Aucune image fournie' });
+  try {
+    const target = Number(req.body.min_side);
+    if (!Number.isInteger(target) || target < 1 || target > 2048) {
+      return res.status(400).json({ error: 'La taille cible doit être comprise entre 1 et 2 048 px.' });
+    }
+    const original = readFileSync(req.file.path);
+    const metadata = await sharp(original).metadata();
+    const { width, height } = metadata.autoOrient ?? metadata;
+    const longSide = Math.max(width, height);
+    if (longSide >= target) return res.sendStatus(204);
+    if (!['jpeg', 'png', 'webp'].includes(metadata.format) || metadata.pages > 1) {
+      return res.status(415).json({ error: 'P-Image Upscale accepte les images JPG, PNG et WebP fixes.' });
+    }
+
+    const rotated = metadata.orientation > 1;
+    const buffer = rotated ? await sharp(original).autoOrient().png().toBuffer() : original;
+    const image = await preparePreviewImage(buffer, `image/${rotated ? 'png' : metadata.format}`, true);
+    const factor = target / longSide;
+    const resolution = factor <= 8
+      ? { upscale_mode: 'factor', factor }
+      : { upscale_mode: 'target', target: Math.ceil(factor * factor * width * height / 1_000_000) };
+    const output = await replicate.run('prunaai/p-image-upscale', { input: {
+      image, ...resolution, output_format: 'png', enhance_realism: false, enhance_details: false
+    }});
+    const upscaled = sharp(await downloadGeneratedImage(output));
+    const result = await upscaled.metadata();
+    if (Math.max(result.width, result.height) <= longSide || Math.abs(result.width * height / (result.height * width) - 1) > 0.02) {
+      throw new Error('Résolution ou proportions inattendues après agrandissement');
+    }
+    const { data, info } = await upscaled.resize(target, target, { fit: 'inside' }).png().toBuffer({ resolveWithObject: true });
+    let updated = data;
+    if (metadata.hasAlpha && !result.hasAlpha) {
+      const alpha = await sharp(buffer).extractChannel('alpha').resize(info.width, info.height).png().toBuffer();
+      updated = await sharp(data).joinChannel(alpha).png().toBuffer();
+    }
+    res.set({ 'X-Image-Width': String(info.width), 'X-Image-Height': String(info.height) }).type('png').send(updated);
+  } catch (err) {
+    console.warn('Style image upscale failed:', err.message);
+    res.status(502).json({ error: 'Impossible d’agrandir la référence avec P-Image Upscale.' });
+  } finally {
+    unlinkSync(req.file.path);
   }
 });
 
@@ -682,6 +729,13 @@ function formatPreviewPrompt(rawPrompt, reference, previewSettings, model, cutou
   return prompt;
 }
 
+async function downloadGeneratedImage(output) {
+  const imageUrl = Array.isArray(output) ? String(output[0]) : String(output);
+  const response = await fetch(imageUrl);
+  if (!response.ok) throw new Error('Impossible de télécharger l\'image générée');
+  return Buffer.from(await response.arrayBuffer());
+}
+
 async function generatePreviewImage(prompt, reference, previewSettings, model) {
   const resolvedPrompt = trimPromptAtBoundary(model === DEFAULT_STYLE_MODEL ? normalizePromptText(prompt) : prompt.trim());
 
@@ -692,11 +746,7 @@ async function generatePreviewImage(prompt, reference, previewSettings, model) {
   const request = buildPreviewRequest(model, resolvedPrompt, previewSettings, reference.image, reference.styleImage);
   const output = await replicate.run(request.model, { input: request.input });
 
-  const imageUrl = Array.isArray(output) ? String(output[0]) : String(output);
-  const response = await fetch(imageUrl);
-  if (!response.ok) throw new Error('Impossible de télécharger l\'image générée');
-  const arrayBuffer = await response.arrayBuffer();
-  const buffer = Buffer.from(arrayBuffer);
+  const buffer = await downloadGeneratedImage(output);
   const extension = model === IDEOGRAM_4_6_STYLE_MODEL ? 'png' : 'webp';
   const filename = `preview-${Date.now()}-${Math.random().toString(36).slice(2, 6)}.${extension}`;
   const destPath = join(IMAGES_DIR, filename);

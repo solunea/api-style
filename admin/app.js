@@ -366,6 +366,7 @@ function openModal(editId) {
   const form = document.getElementById('style-form');
 
   form.reset();
+  document.getElementById('style-upscale-settings').hidden = !!editId;
   resetUploadPreview();
   resetPreviewSection();
   document.getElementById('form-editing-id').value = '';
@@ -451,29 +452,96 @@ function updateUrlPreview() {
 }
 
 let selectedFile = null;
+let styleImagePreparation = null;
+
+function getUploadedStyleFile() {
+  return document.getElementById('tab-upload').style.display === 'none' ? null : selectedFile;
+}
+
+function showUploadStatus(state = '', message = '') {
+  const status = document.getElementById('upload-status');
+  status.style.display = message ? 'block' : 'none';
+  status.className = state ? `upload-status ${state}` : 'upload-status';
+  status.textContent = message;
+}
+
+function renderUploadPreview(file, label = `${file.name} (${(file.size / 1024).toFixed(1)} Ko)`) {
+  const img = document.createElement('img');
+  const name = document.createElement('span');
+  const url = URL.createObjectURL(file);
+  img.onload = img.onerror = () => URL.revokeObjectURL(url);
+  img.alt = 'Image de style';
+  img.src = url;
+  name.textContent = label;
+  document.getElementById('upload-preview').replaceChildren(img, name);
+}
+
+function resetStyleImagePreparation() {
+  styleImagePreparation = null;
+  showUploadStatus();
+  if (selectedFile) renderUploadPreview(selectedFile);
+}
+
+async function prepareStyleFile(file) {
+  const target = Number(document.getElementById('form-style-min-side').value);
+  if (!file || !target || document.getElementById('form-editing-id').value) return file;
+
+  if (styleImagePreparation?.file !== file || styleImagePreparation.target !== target) {
+    const preparation = { file, target };
+    styleImagePreparation = preparation;
+    showUploadStatus('uploading', 'Vérification de la résolution de l’image de style…');
+    preparation.result = (async () => {
+      try {
+        const formData = new FormData();
+        formData.append('image', file);
+        formData.append('min_side', String(target));
+        const res = await fetch(`${API}/api/upscale-style-image`, { method: 'POST', body: formData });
+        if (res.status === 204) {
+          if (styleImagePreparation === preparation) showUploadStatus();
+          return file;
+        }
+        if (!res.ok) throw new Error('Agrandissement indisponible');
+        const pixels = `${res.headers.get('X-Image-Width')} × ${res.headers.get('X-Image-Height')} px`;
+        const name = file.name.replace(/\.[^.]*$/, '');
+        const blob = await res.blob();
+        const suffix = Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
+        const upscaled = new File([blob], `${name}-${suffix}.png`, { type: blob.type });
+        if (styleImagePreparation === preparation) {
+          renderUploadPreview(upscaled, `${file.name} agrandie à ${pixels}`);
+          showUploadStatus('success', `Référence agrandie à ${pixels} avec P-Image Upscale.`);
+        }
+        return upscaled;
+      } catch {
+        if (styleImagePreparation === preparation) {
+          const message = 'Agrandissement indisponible. L’image originale sera utilisée.';
+          showUploadStatus('error', message);
+          showToast(message, 'error');
+        }
+        return file;
+      }
+    })();
+  }
+
+  const preparation = styleImagePreparation;
+  const result = await preparation.result;
+  if (preparation !== styleImagePreparation || file !== getUploadedStyleFile()) {
+    throw new Error('L’image de style ou la taille cible a changé. Relancez l’opération.');
+  }
+  return result;
+}
 
 function handleFileSelect(e) {
   const file = e.target.files[0];
   if (!file) return;
   selectedFile = file;
-
-  const preview = document.getElementById('upload-preview');
-  const reader = new FileReader();
-  reader.onload = (ev) => {
-    preview.innerHTML = `<img src="${ev.target.result}" alt="Preview"><span>${file.name} (${(file.size / 1024).toFixed(1)} Ko)</span>`;
-  };
-  reader.readAsDataURL(file);
-
+  resetStyleImagePreparation();
   document.getElementById('analyze-btn').style.display = '';
 }
 
 function resetUploadPreview() {
   selectedFile = null;
+  resetStyleImagePreparation();
   document.getElementById('upload-preview').innerHTML = '<span class="upload-icon">📁</span><span>Cliquer ou glisser une image</span>';
-  const statusEl = document.getElementById('upload-status');
-  statusEl.style.display = 'none';
-  statusEl.className = 'upload-status';
-  statusEl.textContent = '';
   document.getElementById('analyze-btn').style.display = 'none';
   document.getElementById('analyze-url-btn').style.display = 'none';
 }
@@ -507,17 +575,13 @@ async function handleSubmit(e) {
 
   try {
     // Upload file if selected
-    if (selectedFile && document.getElementById('tab-upload').style.display !== 'none') {
-      const statusEl = document.getElementById('upload-status');
-      statusEl.style.display = 'block';
-      statusEl.className = 'upload-status uploading';
-      statusEl.textContent = '⏳ Upload en cours...';
-
-      const result = await uploadImage(selectedFile);
+    const file = getUploadedStyleFile();
+    if (file) {
+      const prepared = await prepareStyleFile(file);
+      showUploadStatus('uploading', '⏳ Upload en cours...');
+      const result = await uploadImage(prepared);
       image = result.url;
-
-      statusEl.className = 'upload-status success';
-      statusEl.textContent = `✔ ${result.filename}`;
+      showUploadStatus('success', `✔ ${result.filename}`);
     }
 
     // Auto-detect variables from all prompt variants
@@ -558,9 +622,10 @@ async function handleSubmit(e) {
 
 async function analyzeImage() {
   const imageUrl = document.getElementById('form-image-url').value.trim();
-  const useExisting = !selectedFile && imageUrl && imageUrl.startsWith('images/');
+  const file = getUploadedStyleFile();
+  const useExisting = !file && imageUrl.startsWith('images/');
 
-  if (!selectedFile && !useExisting) return showToast('Sélectionnez d\'abord une image', 'error');
+  if (!file && !useExisting) return showToast('Sélectionnez d\'abord une image', 'error');
 
   // Disable both buttons
   const btn = document.getElementById('analyze-btn');
@@ -576,7 +641,7 @@ async function analyzeImage() {
     if (useExisting) {
       formData.append('image_path', imageUrl);
     } else {
-      formData.append('image', selectedFile);
+      formData.append('image', await prepareStyleFile(file));
     }
     const res = await fetch(`${API}/api/analyze`, { method: 'POST', body: formData });
 
@@ -698,7 +763,7 @@ async function generatePreview() {
     if (body.model === 'ideogram-ai/ideogram-4-6' || body.model === 'prunaai/p-image-ideogram') {
       styleImage = document.getElementById('tab-upload').style.display === 'none'
         ? document.getElementById('form-image-url').value.trim()
-        : selectedFile;
+        : await prepareStyleFile(getUploadedStyleFile());
     }
     let request = { method: 'POST', headers: { 'Content-Type': 'application/json' } };
     if (styleImage instanceof File) {

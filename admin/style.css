@@ -853,6 +853,10 @@ main {
   font-size: 1.5rem;
 }
 
+#style-upscale-settings {
+  margin-top: 0.75rem;
+}
+
 .upload-status {
   margin-top: 0.5rem;
   padding: 0.5rem 0.75rem;
